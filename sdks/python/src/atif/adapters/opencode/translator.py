@@ -25,19 +25,20 @@ from .builder import (
     AGENT_NAME,
     OPENCODE_EXT_NAMESPACE,
     _OpenCodeEventBuilder,
-    _TurnAccumulator,
-    append_text_part,
-    as_mapping,
-    as_seq,
     clamp_end_time,
     duration_ms_from_epoch,
     duration_ms_from_iso,
+)
+from .norm import (
+    convert_opencode_file_part,
     extract_model_tuple,
+    extract_opencode_metrics,
     map_outcome_status,
+    normalize_error_info,
     terminal_status_for_error,
 )
-from .norm import convert_opencode_file_part, extract_opencode_metrics, normalize_error_info
 from .parser import OpenCodeSessionPayload, parse_opencode_stream
+from .turn_state import _TurnAccumulator, append_text_part, as_mapping, as_seq
 
 
 def _turn_time_bounds(

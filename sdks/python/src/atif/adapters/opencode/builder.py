@@ -12,72 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared ATIF-E event builder, turn accumulator, and helpers for OpenCode translation."""
+
+"""Shared ATIF-E event builder and timestamp/duration helpers for OpenCode translation."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
-from atif.adapters._common._helpers import (
-    EPOCH_ISO,
-    first_present,
-    parse_iso_time,
-    safe_optional_int,
-)
+from atif.adapters._common._helpers import EPOCH_ISO, first_present, parse_iso_time
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import parse_tool_args
 
-from .norm import (
+from .actions import (
     EXIT_CODE_CANONICAL_TYPES,
+    map_tool_action_type,
+    normalize_opencode_action,
+)
+from .norm import (
+    build_environment,
+    build_model_meta,
     classify_tool_error,
     extract_exit_code,
+    extract_model_tuple,
     extract_tool_output_parts,
     is_aborted_error,
     is_context_overflow_error,
-    map_tool_action_type,
-    normalize_opencode_action,
+    map_outcome_status,
     normalize_stop_reason,
+    terminal_status_for_error,
     unwrap_tool_metadata,
 )
 from .parser import normalize_opencode_timestamp
+from .turn_state import _TurnAccumulator, as_mapping
 
 AGENT_NAME = "opencode"
 OPENCODE_EXT_NAMESPACE = "ai.opencode"
-_VCS_SYSTEMS = frozenset({"git", "jj", "hg", "perforce", "other"})
-_OUTCOME_MAP = {
-    "succeeded": "completed",
-    "failed": "failed",
-    "interrupted": "cancelled",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
-    "aborted": "cancelled",
-}
-
-
-def as_mapping(val: Any) -> Mapping[str, Any]:
-    return val if isinstance(val, Mapping) else {}
-
-
-def as_seq(val: Any) -> Sequence[Any]:
-    return val if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) else ()
-
-
-def append_text_part(parts: list[dict[str, Any]], text: str) -> None:
-    """Append discrete OpenCode text parts separated by ``\\n`` so consolidation won't glue them."""
-    if not text:
-        return
-    if (
-        parts
-        and parts[-1].get("type") == "text"
-        and set(parts[-1]) == {"type", "text"}
-        and isinstance(prev := parts[-1].get("text"), str)
-        and prev
-    ):
-        sep = "" if (prev[-1].isspace() or text[0].isspace()) else "\n"
-        parts[-1]["text"] = f"{prev}{sep}{text}"
-        return
-    parts.append({"type": "text", "text": text})
 
 
 def clamp_end_time(start_time: str, end_time: str) -> str:
@@ -106,56 +76,6 @@ def duration_ms_from_iso(start_ts: str, end_ts: str) -> float | None:
         return None
     diff = (e_dt - s_dt).total_seconds() * 1000.0
     return diff if diff >= 0.0 else None
-
-
-def build_model_meta(
-    model_id: str, provider_id: str = "", variant: str = "", *, clear_parameters: bool = False
-) -> dict[str, Any]:
-    meta: dict[str, Any] = {"name": model_id}
-    if provider_id:
-        meta["provider"] = provider_id
-    if variant:
-        meta["parameters"] = {"variant": variant}
-    elif clear_parameters:
-        meta["parameters"] = {}
-    return meta
-
-
-def extract_model_tuple(raw: Any) -> tuple[str, str, str]:
-    if not isinstance(raw, Mapping):
-        return "", "", ""
-    return (
-        str(first_present(raw, "id", "modelID", "model_id", "name") or "").strip(),
-        str(first_present(raw, "providerID", "provider_id", "provider") or "").strip(),
-        str(raw.get("variant") or "").strip(),
-    )
-
-
-def build_environment(
-    cwd: str, *, vcs: Mapping[str, Any] | None = None, root_dir: str = ""
-) -> dict[str, Any] | None:
-    env: dict[str, Any] = {"cwd": cwd} if cwd else {}
-    vcs_info: dict[str, Any] = {}
-    if isinstance(vcs, Mapping):
-        if sys_name := str(vcs.get("system") or "").strip().lower():
-            vcs_info["system"] = sys_name if sys_name in _VCS_SYSTEMS else "other"
-        if vcs.get("root_dir"):
-            vcs_info["root_dir"] = str(vcs["root_dir"]).strip()
-    if root_dir and vcs_info and "root_dir" not in vcs_info:
-        vcs_info["root_dir"] = root_dir
-    if vcs_info:
-        env["vcs"] = vcs_info
-    return env or None
-
-
-def map_outcome_status(outcome: Any) -> str | None:
-    return _OUTCOME_MAP.get(str(outcome or "").strip().lower())
-
-
-def terminal_status_for_error(raw_error: Any) -> str:
-    if is_aborted_error(raw_error):
-        return "cancelled"
-    return "context_limit" if is_context_overflow_error(raw_error) else "failed"
 
 
 class _OpenCodeEventBuilder:
@@ -592,94 +512,11 @@ class _OpenCodeEventBuilder:
         return self.events
 
 
-class _TurnAccumulator:
-    """Collects content parts, tool declarations/completions, retries, and deferred compactions."""
-
-    def __init__(self) -> None:
-        self.content_parts: list[dict[str, Any]] = []
-        self.actions: list[dict[str, Any]] = []
-        self.completions: list[tuple[dict[str, Any], str]] = []
-        self.patches: list[dict[str, Any]] = []
-        self.deferred_compactions: list[tuple[str, str]] = []
-        self.retry_count: int = 0
-
-    def has_content(self) -> bool:
-        return bool(self.content_parts or self.actions)
-
-    def add_retry(self, raw_attempt: Any) -> None:
-        att = safe_optional_int(raw_attempt)
-        self.retry_count = (
-            max(self.retry_count, att) if (att is not None and att > 0) else self.retry_count + 1
-        )
-
-    def add_part(
-        self,
-        builder: _OpenCodeEventBuilder,
-        part: Mapping[str, Any],
-        fallback_ts: str,
-        *,
-        ptype_override: str = "",
-        allow_ignored: bool = False,
-    ) -> None:
-        ptype = (ptype_override or str(part.get("type") or "")).lower()
-        if ptype == "text":
-            if (
-                not (allow_ignored and part.get("ignored") is True)
-                and isinstance(part.get("text"), str)
-                and part["text"]
-            ):
-                append_text_part(self.content_parts, part["text"])
-        elif ptype == "reasoning":
-            reas: dict[str, Any] = {}
-            if isinstance(part.get("text"), str) and part["text"]:
-                reas["text"] = part["text"]
-            if isinstance(part.get("signature"), str) and part["signature"].strip():
-                reas["signature"] = part["signature"].strip()
-            if reas:
-                self.content_parts.append({"type": "reasoning", "reasoning": reas})
-        elif ptype in ("tool", "tool_use"):
-            if not (tname := str(part.get("tool") or part.get("name") or "").strip()):
-                return
-            call_id = str(part.get("callID") or part.get("id") or part.get("partID") or "").strip()
-            decl, comp_patch, comp_ts = builder.prepare_tool_pair(
-                raw_call_id=call_id,
-                tool_name=tname,
-                state=as_mapping(part.get("state")),
-                fallback_ts=fallback_ts,
-                executed=part.get("executed") if isinstance(part.get("executed"), bool) else None,
-                time_obj=as_mapping(part.get("time")) or None,
-            )
-            self.content_parts.append({"type": "action", "action_id": decl["action_id"]})
-            self.actions.append(decl)
-            if comp_patch is not None:
-                self.completions.append((comp_patch, comp_ts))
-        elif ptype == "subtask":
-            sub_id = builder.unique_action_id(str(part.get("id") or ""))
-            sub_args = {
-                k: part[k] for k in ("agent", "description", "prompt", "command") if part.get(k)
-            }
-            canon = normalize_opencode_action(
-                "task", sub_args, cwd=builder.cwd, exclude_tid=builder.trajectory_id
-            )
-            decl: dict[str, Any] = {
-                "action_id": sub_id,
-                "type": "tool",
-                "name": "task",
-                "arguments": sub_args,
-            }
-            if canon is not None:
-                decl["canonical"] = canon
-            if fallback_ts:
-                decl["start_time"] = fallback_ts
-            self.content_parts.append({"type": "action", "action_id": sub_id})
-            self.actions.append(decl)
-        elif ptype == "patch":
-            self.patches.append(
-                {"hash": str(part.get("hash") or ""), "files": list(as_seq(part.get("files")))}
-            )
-        elif ptype == "retry":
-            self.add_retry(part.get("attempt"))
-        elif ptype == "compaction":
-            self.deferred_compactions.append(
-                ("limit" if part.get("auto") is not False else "manual", fallback_ts)
-            )
+__all__ = [
+    "AGENT_NAME",
+    "OPENCODE_EXT_NAMESPACE",
+    "_OpenCodeEventBuilder",
+    "clamp_end_time",
+    "duration_ms_from_epoch",
+    "duration_ms_from_iso",
+]

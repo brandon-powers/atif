@@ -152,7 +152,7 @@ def test_stream_edge_cases_and_translator_regressions(tmp_path: Path) -> None:
     import io
 
     from atif.adapters._common._helpers import is_opencode_export_shape
-    from atif.adapters.opencode.norm import count_diff_lines
+    from atif.adapters.opencode.actions import count_diff_lines
     from atif.adapters.opencode.parser import iter_opencode_stream_payloads
 
     # 1. Anthropic/Claude JSON with msg_ ID is not misclassified as OpenCode export.
