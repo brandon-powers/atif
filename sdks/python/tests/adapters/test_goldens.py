@@ -32,8 +32,14 @@ _EXPLICIT_AGENT_STEMS = frozenset({"legacy_chat"})
 
 def _discover_golden_pairs() -> list[tuple[str, Path, Path]]:
     pairs: list[tuple[str, Path, Path]] = []
-    for golden in sorted(FIXTURES.glob("*/*.expected.atif.jsonl")):
-        agent = golden.parent.name.replace("_", "-")
+    goldens = [
+        *FIXTURES.glob("*/*.expected.atif.jsonl"),
+        # OpenCode keeps extra real captures under fixtures/opencode/captures/.
+        *FIXTURES.glob("*/*/*.expected.atif.jsonl"),
+    ]
+    for golden in sorted(goldens):
+        agent_dir = golden.parent.parent if golden.parent.name == "captures" else golden.parent
+        agent = agent_dir.name.replace("_", "-")
         stem = golden.name.removesuffix(".expected.atif.jsonl")
         inp = golden.with_name(f"{stem}.jsonl")
         if inp.is_file():

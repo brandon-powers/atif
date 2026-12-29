@@ -1,0 +1,96 @@
+OpenCode fixture provenance
+
+Sibling adapters keep two to four golden pairs in a flat fixtures/<adapter>/
+directory. OpenCode keeps the same pair layout, plus extra real captures,
+because one harness has V1 exports, V2 exports, run --format json logs, a
+SQLite store, and pre-1.2 JSON-folder storage.
+
+Layout
+- Top-level *.jsonl files are the sibling-style core set: V2 minimal, rich
+  tools, compaction, and run log; V1 export, 1.2.0 legacy export, and V1 run log.
+- captures/*.jsonl are extra scenario captures. Each JSONL input has a matching
+  *.expected.atif.jsonl golden. test_goldens.py and the parser ALL_FIXTURES
+  sweeps include both directories.
+- captures/*_db.sql are session-table dumps. They have no JSONL golden. Store
+  tests load them with make_db().
+- Helpers look up a stem in the top-level directory first, then captures/.
+
+Every JSONL file below is also covered by detection, parse, convert-to-valid
+ATIF, and golden parity. The "Named tests" column lists the extra behavior
+checks. "sweeps only" means those extra checks are absent.
+
+Real sessions were captured with OpenCode's built-in models. The usual model is
+opencode/muse-ember-1.1-free. Model-switch and fork sessions continue on
+opencode/deepseek-v4.1-flash-free. The V1 compaction session also uses
+opencode/deepseek-v4.1-flash-free, because muse-ember-1.1-free has a 1M-token
+window and did not compact. Local capture paths, including info.path, are
+replaced with placeholders under /work/opencode, /work/opencode-scripted, and
+/work/atif.
+
+Scripted sessions still in use, from the earlier fake provider:
+- v1_legacy.jsonl: OpenCode 1.2.0, model fake-1. Real 1.2.0 runs hit the free usage limit.
+- captures/v2_0_compaction.jsonl: OpenCode 2.0.0, model fake-1. Real 2.0.0 runs overflowed and the automatic compaction failed.
+
+JSONL inventory
+
+file                               kind       ver     origin    scenario                         named tests
+minimal.jsonl                      v2 export  2.6.7   real      shell session                    test_minimal_v2_session; constructed running/interrupt/shell/skill/model-patch edits
+rich_session.jsonl                 v2 export  2.6.7   real      tools, media, background, child  test_rich_v2_tools_and_background_work; constructed location/reasoning/id/switch edits
+compaction.jsonl                   v2 export  2.6.7   real      successful compaction            test_compaction; test_v2_compaction_variants edits a copy
+run_json.jsonl                     run log    2.6.7   real      background shell run             test_run_json_matches_export with v2_background_shell
+v1_export.jsonl                    v1 export  1.19.6  real      rich V1 session                  test_v1_rich_session
+v1_legacy.jsonl                    v1 export  1.2.0   scripted  legacy tokens and bash           test_legacy_v1_tokens; constructed shell/retry/background edits
+v1_run_json.jsonl                  run log    1.19.6  real      V1 run with tools                test_v1_run_json_error_before_cleanup_and_synthetic
+captures/v1_agent_switch.jsonl     v1 export  1.19.6  real      plan to build                    test_captured_agent_switch
+captures/v1_child.jsonl            v1 export  1.19.6  real      subagent child                   test_fork_and_child_lineage with v1_export
+captures/v1_compaction.jsonl       v1 export  1.19.6  real      compaction; big.txt reads trimmed test_compaction; constructed retry/fail/running edits
+captures/v1_denied.jsonl           v1 export  1.19.6  real      policy and user denials          test_permission_denials
+captures/v1_error_run.jsonl        run log    1.19.6  real      failed run, one error event      test_failed_runs_keep_cost_rollup; standalone error convert
+captures/v1_mcp.jsonl              v1 export  1.19.6  real      demo_echo MCP tool               test_captured_mcp_call_is_preserved
+captures/v1_model_switch.jsonl     v1 export  1.19.6  real      muse-ember then deepseek         test_model_switch
+captures/v1_tools.jsonl            v1 export  1.19.6  real      glob, webfetch, skill, todo      test_captured_glob_fetch_and_skill
+captures/v2_0_compaction.jsonl     v2 export  2.0.0   scripted  compaction and leftover cost     test_compaction
+captures/v2_0_error_run.jsonl      run log    2.0.0   real      failed run, one error event      test_failed_runs_keep_cost_rollup
+captures/v2_agent_switch.jsonl     v2 export  2.6.7   real      plan to build                    test_captured_agent_switch
+captures/v2_background_shell.jsonl v2 export  2.6.7   real      detached background shell        test_run_json_matches_export with run_json
+captures/v2_child.jsonl            v2 export  2.6.7   real      subagent child                   test_fork_and_child_lineage with rich_session
+captures/v2_denied.jsonl           v2 export  2.6.7   real      policy denials                   test_permission_denials
+captures/v2_denied_run.jsonl       run log    2.6.7   real      same denial session as run log   test_permission_denials; run reorder check
+captures/v2_error.jsonl            v2 export  2.6.7   real      unknown model no-such-model      test_failed_runs_keep_cost_rollup
+captures/v2_error_run.jsonl        run log    2.6.7   real      failed run, one error event      test_failed_runs_keep_cost_rollup
+captures/v2_execute_failure.jsonl  v2 export  2.6.7   real      failed execute script            test_execute_failure_is_errored
+captures/v2_fork.jsonl             v2 export  2.6.7   real      fork with copied prefix          test_fork_and_child_lineage
+captures/v2_location.jsonl         v2 export  2.6.7   real      Linux location switch            test_captured_location_switch
+captures/mac_v2_location.jsonl     v2 export  2.6.7   real      macOS location switch, darwin    test_captured_macos_location_switch
+captures/v2_mcp.jsonl              v2 export  2.6.7   real      demo.echo nested in execute      test_v2_mcp_call_through_execute_is_preserved
+captures/v2_media.jsonl            v2 export  2.6.7   real      PNG attachment                   store test_media_db_matches_export
+captures/v2_model_switch.jsonl     v2 export  2.6.7   real      muse-ember then deepseek         test_model_switch
+captures/v2_model_switch_run.jsonl run log    2.6.7   real      same model-switch session        test_run_json_matches_export; retry and late-error edits
+captures/v2_question.jsonl         v2 export  2.6.7   real      cancelled question tool          test_captured_question_is_cancelled
+captures/v2_tools.jsonl            v2 export  2.6.7   real      glob, webfetch, skill            test_captured_glob_fetch_and_skill
+
+SQL inventory
+
+file                         matches                 named tests
+captures/v1_rich_db.sql      v1_export.jsonl         test_db_matches_export; share_url edit
+captures/v2_rich_db.sql      rich_session.jsonl      test_db_matches_export; split/inline content edit; test_v2_store_copies_session_version
+captures/v2_media_db.sql     v2_media.jsonl          media hydrate, locations, WAL, overwrite, fork edits; test_adapters_zero_dep_and_convert_requires_pydantic
+captures/v2_migrated_db.sql  V1 leftovers after V2   test_migrated_v1_sessions_are_not_resurrected; test_v2_store_copies_session_version
+
+Other capture notes
+- captures/v1_compaction.jsonl: Repeated 53 KB big.txt read dumps are trimmed; both compaction events are kept.
+- captures/v2_mcp.jsonl: The MCP call is stored inside the execute tool.
+- captures/v2_fork.jsonl: Copied prefix messages keep the parent session and are marked on the fork steps.
+- captures/mac_v2_location.jsonl: Other macOS captures repeated scenarios already stored above and were not added again.
+- captures/*_db.sql: session tables from the matching real database, without cached models-dev catalog kv rows.
+- captures/v2_media_db.sql: includes the blob row for the captured PNG.
+
+Constructed tests edit a captured session for a retry, a running status, a user-started shell, a reasoning signature, and a failed V2 compaction. Those edits are not captures. Most real V1 and V2 captures already include reasoning signatures from reasoningEncryptedContent.
+
+Upstream storage references (anomalyco/opencode)
+- v0.5.29: https://github.com/anomalyco/opencode/releases/tag/v0.5.29 (unsupported slug layout)
+- v0.6.0:  https://github.com/anomalyco/opencode/releases/tag/v0.6.0 (storage/ JSON folders)
+- v1.2.0:  https://github.com/anomalyco/opencode/releases/tag/v1.2.0 (SQLite store)
+- v1.19.6: https://github.com/anomalyco/opencode/releases/tag/v1.19.6 (V1 export / run-json capture)
+- v2.0.0:  https://github.com/anomalyco/opencode/releases/tag/v2.0.0 (V2 schema / compaction capture)
+- v2.6.7:  https://github.com/anomalyco/opencode/releases/tag/v2.6.7 (V2 export / SQLite capture)
