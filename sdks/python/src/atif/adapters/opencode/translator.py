@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -719,6 +719,27 @@ def child_action_ids(events: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     return found
 
 
+def _payload_root(payload: OpenCodeSessionPayload, parents: Mapping[str, str]) -> str:
+    root = as_str(payload.info.get("id"))
+    seen = {root}
+    while (up := parents.get(root)) and up not in seen:
+        root = up
+        seen.add(root)
+    return root
+
+
+def _link_parent_action(
+    events: list[dict[str, Any]], actions: Mapping[tuple[str, str], str]
+) -> list[dict[str, Any]]:
+    if not events:
+        return events
+    header = events[0]["event"]["trajectory"]
+    key = (header.get("parent_trajectory_id", ""), events[0]["trajectory_id"])
+    if aid := actions.get(key):
+        header["parent_action_id"] = aid
+    return events
+
+
 def translate_opencode_payloads(
     payloads: Sequence[OpenCodeSessionPayload],
     *,
@@ -726,34 +747,91 @@ def translate_opencode_payloads(
     trajectory_id: str = "",
 ) -> list[dict[str, Any]]:
     """Translate parsed OpenCode sessions, linking child trajectories to parent actions."""
-    if len(payloads) == 1:
-        return translate_opencode_session_to_atif_events(
-            payloads[0], session_id=session_id, trajectory_id=trajectory_id
+    return list(
+        iter_translate_opencode_payloads(
+            payloads, session_id=session_id, trajectory_id=trajectory_id
         )
-    parents = {as_str(p.info.get("id")): as_str(p.info.get("parentID")) for p in payloads}
-    translated: list[list[dict[str, Any]]] = []
+    )
+
+
+def iter_translate_opencode_payloads(
+    payloads: Iterable[OpenCodeSessionPayload],
+    *,
+    session_id: str = "",
+    trajectory_id: str = "",
+) -> Iterator[dict[str, Any]]:
+    """Translate OpenCode payloads as they arrive, linking children once parents are known."""
+    incoming = iter(payloads)
+    first = next(incoming, None)
+    if first is None:
+        return
+    second = next(incoming, None)
+    if second is None:
+        yield from translate_opencode_session_to_atif_events(
+            first, session_id=session_id, trajectory_id=trajectory_id
+        )
+        return
+
+    parents: dict[str, str] = {}
+    seen_ids: set[str] = set()
+    translated_ids: set[str] = set()
     actions: dict[tuple[str, str], str] = {}
-    for payload in payloads:
-        root = as_str(payload.info.get("id"))
-        seen = {root}
-        while (up := parents.get(root)) and up not in seen:
-            root = up
-            seen.add(root)
-        payload.root_id = root
-        evs = translate_opencode_session_to_atif_events(payload)
-        if evs:
-            tid = evs[0]["trajectory_id"]
-            actions.update({(tid, child): aid for child, aid in child_action_ids(evs).items()})
-        translated.append(evs)
-    out: list[dict[str, Any]] = []
-    for evs in translated:
-        if evs:
-            header = evs[0]["event"]["trajectory"]
-            key = (header.get("parent_trajectory_id", ""), evs[0]["trajectory_id"])
-            if aid := actions.get(key):
-                header["parent_action_id"] = aid
-        out.extend(evs)
-    return out
+    queued: list[tuple[OpenCodeSessionPayload, list[dict[str, Any]] | None]] = []
+
+    def remember(payload: OpenCodeSessionPayload) -> None:
+        pid = as_str(payload.info.get("id"))
+        parents[pid] = as_str(payload.info.get("parentID"))
+        seen_ids.add(pid)
+        queued.append((payload, None))
+
+    def chain_ready(payload: OpenCodeSessionPayload, *, eof: bool) -> bool:
+        current = as_str(payload.info.get("id"))
+        walked = {current}
+        while parent := parents.get(current):
+            if parent not in seen_ids and not eof:
+                return False
+            if parent not in parents:
+                return True
+            if parent in walked:
+                return True
+            walked.add(parent)
+            current = parent
+        declared = as_str(payload.info.get("parentID"))
+        return eof or not declared or declared in seen_ids
+
+    def translate_one(payload: OpenCodeSessionPayload) -> list[dict[str, Any]]:
+        payload.root_id = _payload_root(payload, parents)
+        events = translate_opencode_session_to_atif_events(payload)
+        translated_ids.add(as_str(payload.info.get("id")))
+        if events:
+            tid = events[0]["trajectory_id"]
+            actions.update({(tid, child): aid for child, aid in child_action_ids(events).items()})
+        return events
+
+    def flush(*, eof: bool) -> Iterator[dict[str, Any]]:
+        progressed = True
+        while progressed:
+            progressed = False
+            for index, (payload, events) in enumerate(queued):
+                parent = as_str(payload.info.get("parentID"))
+                if (
+                    events is None
+                    and chain_ready(payload, eof=eof)
+                    and (eof or not parent or parent in translated_ids or parent not in seen_ids)
+                ):
+                    queued[index] = (payload, translate_one(payload))
+                    progressed = True
+        while queued and queued[0][1] is not None:
+            _, events = queued.pop(0)
+            yield from _link_parent_action(events or [], actions)
+
+    remember(first)
+    remember(second)
+    yield from flush(eof=False)
+    for payload in incoming:
+        remember(payload)
+        yield from flush(eof=False)
+    yield from flush(eof=True)
 
 
 def translate_opencode_to_atif_events(
@@ -772,6 +850,7 @@ __all__ = [
     "AGENT_NAME",
     "OPENCODE_EXT_NAMESPACE",
     "child_action_ids",
+    "iter_translate_opencode_payloads",
     "translate_opencode_payloads",
     "translate_opencode_session_to_atif_events",
     "translate_opencode_to_atif_events",

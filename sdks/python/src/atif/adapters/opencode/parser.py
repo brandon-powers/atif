@@ -228,8 +228,12 @@ def _run_payloads(grouped: dict[str, list[dict[str, Any]]]) -> Iterator[OpenCode
 def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
     """Stream JSONL line by line, returning ``(multi_session, payloads_or_raw_bytes)``.
 
-    Returns ``(False, raw_bytes)`` when the first non-empty line is not one JSON object, so the
-    caller can fall back to buffered parsing of pretty-printed JSON or an array.
+    Export payloads are yielded as soon as their line arrives. Run-json events are grouped
+    by session and yielded when the stream ends, because one run session is incomplete until
+    then. Returns ``(False, raw_bytes)`` when the first non-empty line is not one JSON object,
+    so the caller can fall back to buffered parsing of pretty-printed JSON or an array.
+    ``multi_session`` is false until the generator has been consumed; callers that need the
+    flag should count payloads while translating.
     """
     first_line = b""
     while chunk := stream.readline():
@@ -245,43 +249,16 @@ def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
     if first_obj is None:
         return False, first_line + stream.read()
 
-    if is_opencode_export(first_obj):
-        second_export: dict[str, Any] | None = None
-        grouped_tail: dict[str, list[dict[str, Any]]] = {}
-        for obj in _iter_json_lines(stream):
+    def _yield_payloads() -> Iterator[OpenCodeSessionPayload]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
             if is_opencode_export(obj):
-                second_export = obj
-                break
-            if _is_run_json(obj):
-                grouped_tail.setdefault(obj["sessionID"].strip(), []).append(obj)
-
-        def _yield_exports() -> Iterator[OpenCodeSessionPayload]:
-            yield _export_payload(first_obj)
-            if second_export is not None:
-                yield _export_payload(second_export)
-                for obj in _iter_json_lines(stream):
-                    if is_opencode_export(obj):
-                        yield _export_payload(obj)
-                    elif _is_run_json(obj):
-                        grouped_tail.setdefault(obj["sessionID"].strip(), []).append(obj)
-            yield from _run_payloads(grouped_tail)
-
-        return (second_export is not None or bool(grouped_tail)), _yield_exports()
-
-    trailing_exports: list[dict[str, Any]] = []
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
-        if is_opencode_export(obj):
-            trailing_exports.append(obj)
-        elif _is_run_json(obj):
-            grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
-
-    def _yield_groups() -> Iterator[OpenCodeSessionPayload]:
-        for exp in trailing_exports:
-            yield _export_payload(exp)
+                yield _export_payload(obj)
+            elif _is_run_json(obj):
+                grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
         yield from _run_payloads(grouped)
 
-    return ((len(trailing_exports) + len(grouped)) > 1), _yield_groups()
+    return False, _yield_payloads()
 
 
 __all__ = [

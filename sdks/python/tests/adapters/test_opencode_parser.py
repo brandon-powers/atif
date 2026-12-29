@@ -216,9 +216,9 @@ def test_stream_payloads_and_buffered_parity() -> None:
         _stream(SQLITE_MAGIC + b"\x00" * 32)
 
     export = fixture("minimal").read_bytes()
-    multi, payloads = _stream(export if export.endswith(b"\n") else export + b"\n")
-    assert multi is False
-    assert [p.info["id"] for p in payloads] == [load_export("minimal")["info"]["id"]]
+    _, payloads = _stream(export if export.endswith(b"\n") else export + b"\n")
+    parsed = list(payloads)
+    assert [p.info["id"] for p in parsed] == [load_export("minimal")["info"]["id"]]
 
     pretty = json.dumps(load_export("minimal"), indent=2).encode()
     pretty_multi, pretty_raw = _stream(pretty)
@@ -228,17 +228,22 @@ def test_stream_payloads_and_buffered_parity() -> None:
     )
 
     run = fixture("run_json").read_bytes()
-    run_multi, run_payloads = _stream(run)
-    assert run_multi is False
+    _, run_payloads = _stream(run)
     assert [p.schema_version for p in run_payloads] == ["run-json"]
     assert list(adapters.iter_events_bytes(run, from_format="opencode")) == (
         translate_opencode_to_atif_events(run)
     )
 
     mixed = export.rstrip() + b"\n" + run
-    mixed_multi, mixed_payloads = _stream(mixed)
-    assert mixed_multi is True
+    _, mixed_payloads = _stream(mixed)
     assert [p.schema_version for p in mixed_payloads] == ["v2", "run-json"]
     assert list(adapters.iter_events_bytes(mixed, from_format="opencode")) == (
         translate_opencode_to_atif_events(mixed)
+    )
+
+    parent = fixture("rich_session").read_bytes().rstrip()
+    child = fixture("v2_child").read_bytes().rstrip()
+    pair = parent + b"\n" + child + b"\n"
+    assert list(adapters.iter_events_bytes(pair, from_format="opencode")) == (
+        translate_opencode_to_atif_events(pair)
     )
