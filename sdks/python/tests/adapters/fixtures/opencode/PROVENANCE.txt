@@ -1,0 +1,22 @@
+OpenCode fixture provenance
+
+Real sessions were captured with OpenCode's built-in models. The usual model is
+opencode/muse-ember-1.1-free. Model-switch and fork sessions continue on
+opencode/deepseek-v4.1-flash-free. Paths inside the files are the capture machine's
+directories.
+
+Scripted sessions still in use, from the earlier fake provider:
+- v1_legacy.jsonl: OpenCode 1.2.0, model fake-1. A real 1.2.0 run hit the free usage limit.
+- captures/v1_compaction.jsonl: OpenCode 1.19.6, model fake-1. Real runs did not compact.
+- captures/v2_0_compaction.jsonl: OpenCode 2.0.0, model fake-1. Real runs did not compact.
+- captures/v1_error.jsonl: OpenCode 1.19.6, model fake-1. The real failed export kept only the user message. captures/v1_error_run.jsonl is the real failed run log.
+
+Real sessions:
+- minimal.jsonl, rich_session.jsonl, compaction.jsonl, run_json.jsonl: OpenCode 2.6.7
+- v1_export.jsonl, v1_run_json.jsonl, captures/v1_*.jsonl except the scripted files above: OpenCode 1.19.6
+- captures/v2_0_error_run.jsonl: OpenCode 2.0.0
+- captures/v2_*.jsonl except v2_0_*: OpenCode 2.6.7
+- captures/v2_mcp.jsonl: OpenCode 2.6.7. The MCP call is stored inside the execute tool.
+- captures/*_db.sql: session tables from the matching real database
+
+Constructed tests edit a captured session for a retry, a running status, a user-started shell, and a reasoning signature. Those edits are not captures.

@@ -84,15 +84,25 @@ def test_db_matches_export(db_name: str, export: str, tmp_path: Path) -> None:
     exp_traj, exp_steps = convert(export, tmp_path)
     assert steps == exp_steps
     assert traj["final_metrics"] == exp_traj["final_metrics"]
-    assert traj["environments"][0]["vcs"] == {
-        "system": "git",
-        "root_dir": "/tmp/real-oc/suite/proj",
-    }
+    source = load_export(export)
+    directory = source["info"].get("directory") or source["info"]["location"]["directory"]
+    assert traj["environments"][0]["vcs"] == {"system": "git", "root_dir": directory}
     (child_id,) = set(sessions) - {src_id}
     child = sessions[child_id][0]
     assert child["session_id"] == src_id
     assert child["parent_action_id"] in {a["action_id"] for a in actions(steps)}
     assert db.read_bytes() == before
+
+
+def test_media_db_matches_export(tmp_path: Path) -> None:
+    db = make_db(tmp_path / "opencode.db", "v2_media_db")
+    ((traj, steps),) = _load(db, tmp_path).values()
+    exp_traj, exp_steps = convert("v2_media", tmp_path)
+    assert traj["id"] == exp_traj["id"]
+    assert [s["source"] for s in steps] == [s["source"] for s in exp_steps]
+    assert [a["name"] for a in actions(steps)] == [a["name"] for a in actions(exp_steps)]
+    image = next(c for c in steps[0]["content"] if c["type"] == "image")
+    assert image["source"]["digest"].startswith("urn:sha256:")
 
 
 def test_split_and_inline_content_are_merged(tmp_path: Path) -> None:
