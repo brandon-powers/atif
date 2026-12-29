@@ -12,602 +12,498 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read-only SQLite :class:`StoreSession` for OpenCode ``opencode.db`` databases."""
+
+"""Read-only access to OpenCode's SQLite session store."""
 
 from __future__ import annotations
 
-import math
+import base64
 import os
 import sqlite3
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from atif.adapters._common._helpers import parse_json_safe
+from atif.adapters._common._helpers import parse_iso_time
+from atif.adapters.discovery import make_file_session_ref, walk_session_files
 from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef
 
-from .parser import OpenCodeSessionPayload
-from .translator import AGENT_NAME, translate_opencode_session_to_atif_events
-
-_SQLITE_TIMEOUT_SEC = 5.0
-_SQLITE_BUSY_TIMEOUT_MS = int(_SQLITE_TIMEOUT_SEC * 1000)
+from .norm import MEDIA_REF_RE, as_seq, as_str
+from .parser import SQLITE_MAGIC, OpenCodeSessionPayload, load_json, looks_like_opencode
+from .translator import AGENT_NAME, child_action_ids, translate_opencode_session_to_atif_events
 
 
 @dataclass(frozen=True, slots=True)
-class _SchemaSpec:
-    schema: str
-    sess_tbl: str
-    msg_tbl: str
-    part_tbl: str
-    req_msg_cols: frozenset[str]
-    req_part_cols: frozenset[str]
-    discover_cols: tuple[str, ...]
-    info_cols: tuple[str, ...]
+class _Schema:
+    name: str
+    session: str
+    message: str
+    part: str
 
 
-@dataclass(frozen=True, slots=True)
-class _DiscoveredSession:
-    rank: tuple[float, int]
-    ref: SessionRef
-    db_key: str
-    schema: str
+_V2 = _Schema("v2", "session_v2", "session_message", "session_part")
+_V1 = _Schema("v1", "session", "message", "part")
+_SCHEMAS = {s.name: s for s in (_V2, _V1)}
+_V2_STEPS = "'user','assistant','synthetic','system','skill','shell','compaction'"
 
 
-_SCHEMA_SPECS = (
-    _SchemaSpec(
-        schema="v2",
-        sess_tbl="session_v2",
-        msg_tbl="session_message",
-        part_tbl="session_part",
-        req_msg_cols=frozenset({"id", "session_id", "type", "time_created", "data"}),
-        req_part_cols=frozenset({"session_id", "message_id", "ordinal", "data"}),
-        discover_cols=(
-            "id",
-            "parent_id",
-            "fork_session_id",
-            "title",
-            "directory",
-            "time_created",
-            "time_updated",
-        ),
-        info_cols=(
-            "id",
-            "project_id",
-            "workspace_id",
-            "parent_id",
-            "fork_session_id",
-            "fork_boundary",
-            "slug",
-            "directory",
-            "path",
-            "title",
-            "version",
-            "share_url",
-            "agent",
-            "model",
-            "idle_outcome",
-            "time_created",
-            "time_updated",
-        ),
-    ),
-    _SchemaSpec(
-        schema="v1",
-        sess_tbl="session",
-        msg_tbl="message",
-        part_tbl="part",
-        req_msg_cols=frozenset({"id", "session_id", "time_created", "data"}),
-        req_part_cols=frozenset({"id", "session_id", "message_id", "data"}),
-        discover_cols=("id", "parent_id", "title", "directory", "time_created", "time_updated"),
-        info_cols=(
-            "id",
-            "project_id",
-            "parent_id",
-            "slug",
-            "directory",
-            "title",
-            "version",
-            "share_url",
-            "agent",
-            "model",
-            "time_created",
-            "time_updated",
-        ),
-    ),
-)
-_SPEC_BY_SCHEMA = {spec.schema: spec for spec in _SCHEMA_SPECS}
-_SCALAR_FIELDS = ("slug", "title", "version", "share_url", "agent")
-
-
-def _sqlite_ro_uri(db_path: Path, *, immutable: bool = False) -> str:
-    # Path.as_uri() handles POSIX, Windows drive letters, UNC paths, and RFC 3986 escaping.
-    return f"{db_path.resolve().as_uri()}?mode=ro{'&immutable=1' if immutable else ''}"
-
-
-def _is_readonly_fs_error(exc: sqlite3.OperationalError) -> bool:
-    msg = str(exc).lower()
-    if "locked" in msg or "busy" in msg:
-        return False
-    return any(k in msg for k in ("readonly", "read-only", "unable to open database file"))
-
-
-def _open_ro_conn(uri: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_SEC, isolation_level=None)
+def _open(db: Path, flags: str) -> sqlite3.Connection:
+    # Path.as_uri() escapes POSIX, Windows drive, and UNC paths.
+    conn = sqlite3.connect(f"{db.as_uri()}?{flags}", uri=True, timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
     try:
-        conn.row_factory = sqlite3.Row
-        conn.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
-        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA query_only = ON")
-        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
-        return conn
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
     except BaseException:
-        with suppress(sqlite3.Error):
-            conn.close()
+        conn.close()
         raise
+    return conn
 
 
-def _connect_readonly(db_path: Path) -> sqlite3.Connection:
-    """Open ``db_path`` strictly read-only, falling back to ``immutable=1`` only on ROFS."""
+def _is_readonly_fs_error(exc: sqlite3.OperationalError, db: Path) -> bool:
+    """Whether a WAL database failed to open only because its directory is not writable."""
+    code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+    if code == sqlite3.SQLITE_READONLY:
+        return True
+    return (
+        code == sqlite3.SQLITE_CANTOPEN
+        and os.access(db, os.R_OK)
+        and not os.access(db.parent, os.W_OK)
+    )
+
+
+def _connect_readonly(db: Path) -> sqlite3.Connection:
+    """Open ``db`` read-only, falling back to ``immutable=1`` on a read-only filesystem.
+
+    SQLite may create empty ``-wal`` and ``-shm`` sidecars beside a WAL-mode database.
+    """
     try:
-        return _open_ro_conn(_sqlite_ro_uri(db_path))
+        return _open(db, "mode=ro")
     except sqlite3.OperationalError as exc:
-        if not _is_readonly_fs_error(exc):
+        if not _is_readonly_fs_error(exc, db):
             raise
-        conn = _open_ro_conn(_sqlite_ro_uri(db_path, immutable=True))
-        wal_path = db_path.with_name(f"{db_path.name}-wal")
-        wal_size = 0
+        conn = _open(db, "mode=ro&immutable=1")
+        wal = db.with_name(f"{db.name}-wal")
         with suppress(OSError):
-            wal_size = wal_path.stat().st_size
-        if wal_size > 0:
-            warnings.warn(
-                f"Opening {db_path} with immutable=1 due to read-only filesystem error "
-                f"({exc}); uncheckpointed WAL frames in {wal_path.name} cannot be read cleanly.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            if wal.stat().st_size:
+                warnings.warn(
+                    f"Opening {db} read-only without uncheckpointed changes in {wal.name}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return conn
 
 
-def _parse_json_dict(raw: Any) -> dict[str, Any]:
-    parsed = parse_json_safe(raw)
-    return dict(parsed) if isinstance(parsed, Mapping) else {}
+def _json(raw: Any) -> dict[str, Any]:
+    val = load_json(raw) if isinstance(raw, str) else None
+    return val if isinstance(val, dict) else {}
 
 
-def _qi(name: str) -> str:
-    return f'"{name.replace(chr(34), chr(34) * 2)}"'
+def _is_sqlite(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(16) == SQLITE_MAGIC
+    except OSError:
+        return False
 
 
-def _epoch_ms_to_sec(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-        try:
-            fval = float(val)
-        except OverflowError:
-            return None
-        if not math.isfinite(fval):
-            return None
-        return fval / 1000.0 if fval >= 100_000_000_000 else fval
-    return None
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
-def _safe_realpath(path: Path) -> str | None:
-    with suppress(OSError, RuntimeError):
-        return os.path.realpath(path)
-    return None
+def _listdir(directory: Path) -> list[Path]:
+    with suppress(OSError):
+        return sorted(directory.iterdir())
+    return []
 
 
-def _dedup_existing_files(candidates: Sequence[Path]) -> list[Path]:
-    deduped, seen = [], set()
-    for path in candidates:
-        if path.is_file() and (rp := _safe_realpath(path)) is not None and rp not in seen:
-            seen.add(rp)
-            deduped.append(path)
-    return deduped
+def default_data_dirs(default_locations: Sequence[str]) -> list[Path]:
+    """Return OpenCode data directories, honoring ``XDG_DATA_HOME``."""
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if default_locations and xdg and os.path.isabs(xdg):
+        return [Path(xdg) / "opencode"]
+    return [Path(loc).expanduser() for loc in default_locations]
 
 
-def _scan_dir_for_dbs(directory: Path) -> list[Path]:
-    primary = directory / "opencode.db"
-    found = [primary] if primary.is_file() else []
-    found.extend(
-        p for p in sorted(directory.glob("opencode-*.db")) if p.is_file() and p not in found
-    )
-    if not found:
-        for pat in ("*.db", "*.sqlite", "*.sqlite3"):
-            found.extend(p for p in sorted(directory.glob(pat)) if p.is_file() and p not in found)
-    return found
+def resolved_locations(default_locations: Sequence[str]) -> list[str]:
+    """Return the directories holding OpenCode data under the current environment."""
+    dirs = default_data_dirs(default_locations)
+    env_db = os.environ.get("OPENCODE_DB", "").strip()
+    if dirs and env_db and env_db != ":memory:":
+        return [str((dirs[0] / Path(env_db).expanduser()).parent)]
+    return [str(d) for d in dirs]
 
 
 def resolve_opencode_db_paths(
     location: PathLike | None, default_locations: Sequence[str]
 ) -> list[Path]:
-    """Resolve existing OpenCode SQLite DB files following ``database-path.ts`` semantics."""
+    """Resolve existing OpenCode SQLite files the way OpenCode's ``databasePath`` does."""
     if location is not None:
-        loc_path = Path(location).expanduser()
-        if loc_path.is_file():
-            return _dedup_existing_files([loc_path])
-        return _dedup_existing_files(_scan_dir_for_dbs(loc_path)) if loc_path.is_dir() else []
-    if not default_locations:
-        return []
-
-    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
-    roots = (
-        [Path(xdg_data) / "opencode"]
-        if xdg_data and os.path.isabs(xdg_data)
-        else [Path(loc).expanduser() for loc in default_locations]
-    )
-    if env_db := os.environ.get("OPENCODE_DB", "").strip():
-        if env_db == ":memory:":
+        loc = Path(location).expanduser()
+        candidates = (
+            [loc] if _is_file(loc) else [p for p in _listdir(loc) if p.suffix in (".db", ".sqlite")]
+        )
+    elif env_db := os.environ.get("OPENCODE_DB", "").strip():
+        if env_db == ":memory:" or not default_locations:
             return []
-        env_path = Path(env_db).expanduser()
-        return _dedup_existing_files(
-            [env_path] if env_path.is_absolute() else [r / env_path for r in roots]
+        path = Path(env_db).expanduser()
+        candidates = [root / path for root in default_data_dirs(default_locations)][:1]
+    else:
+        candidates = [
+            p
+            for root in default_data_dirs(default_locations)
+            for p in _listdir(root)
+            if p.name == "opencode.db" or (p.name.startswith("opencode-") and p.suffix == ".db")
+        ]
+    seen: dict[str, Path] = {}
+    for path in candidates:
+        if _is_file(path) and _is_sqlite(path):
+            seen.setdefault(os.path.realpath(path), path)
+    return list(seen.values())
+
+
+def find_export_files(location: PathLike | None, agent: str) -> list[SessionRef]:
+    """Return OpenCode export or ``run --format json`` files at an explicit location."""
+    if location is None:
+        return []
+    loc = Path(location).expanduser()
+    refs: list[SessionRef] = []
+    if _is_file(loc):
+        with suppress(OSError):
+            refs.append(make_file_session_ref(agent, loc, loc.stat()))
+    else:
+        refs = walk_session_files(loc, agent, suffixes=(".json", ".jsonl"), max_depth=0)
+    found = []
+    for ref in refs:
+        assert ref.path is not None
+        with suppress(OSError):
+            with ref.path.open("rb") as fh:
+                head = fh.read(65_536)
+                if len(head) == 65_536 and b"\n" not in head:
+                    head += fh.readline(16 * 1024 * 1024)
+            if looks_like_opencode(head):
+                found.append(ref)
+    return found
+
+
+class _Database:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.conn = _connect_readonly(path)
+        try:
+            rows = self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            self.tables = {r["name"] for r in rows}
+        except BaseException:
+            self.conn.close()
+            raise
+        self.schemas = [s for s in (_V2, _V1) if {s.session, s.message} <= self.tables]
+        self.blobs: dict[str, str] = {}
+
+    def close(self) -> None:
+        with suppress(sqlite3.Error):
+            self.conn.close()
+
+    def _legacy_filter(self) -> tuple[str, tuple[str, ...]] | None:
+        """Limit V1 sessions to those V2 has not yet migrated; V2 leaves the old rows behind."""
+        state: dict[str, Any] = {}
+        if "kv" in self.tables:
+            row = self.conn.execute("SELECT value FROM kv WHERE key = 'migration.v1-v2'").fetchone()
+            state = _json(row["value"]) if row else {}
+        if state.get("phase") == "completed":
+            return None
+        clause = "s.id NOT IN (SELECT id FROM session_v2)"
+        if cursor := as_str(state.get("cursor")):
+            return f"{clause} AND s.id < ?", (cursor,)
+        return clause, ()
+
+    def discover(self, agent: str) -> list[SessionRef]:
+        refs: list[SessionRef] = []
+        for schema in self.schemas:
+            where, params = "1", ()
+            if schema is _V1 and _V2 in self.schemas:
+                legacy = self._legacy_filter()
+                if legacy is None:
+                    continue
+                where, params = legacy
+            counted = f"SUM(type IN ({_V2_STEPS}))" if schema is _V2 else "COUNT(*)"
+            parts = (
+                f"SELECT session_id, COUNT(*) n, MAX(time_updated) upd, SUM(LENGTH(data)) size "
+                f"FROM {schema.part} GROUP BY session_id"
+                if schema.part in self.tables
+                else "SELECT NULL session_id, 0 n, 0 upd, 0 size"
+            )
+            query = (
+                f"SELECT s.*, m.steps, m.n mn, m.upd mu, m.size ms, p.n pn, p.upd pu, p.size ps "
+                f"FROM {schema.session} s JOIN (SELECT session_id, {counted} steps, COUNT(*) n, "
+                f"MAX(time_updated) upd, SUM(LENGTH(data)) size FROM {schema.message} "
+                f"GROUP BY session_id) m ON m.session_id = s.id "
+                f"LEFT JOIN ({parts}) p ON p.session_id = s.id WHERE m.steps > 0 AND {where}"
+            )
+            for row in self.conn.execute(query, params):
+                refs.append(self._ref(agent, schema, dict(row)))
+        return refs
+
+    def _ref(self, agent: str, schema: _Schema, row: dict[str, Any]) -> SessionRef:
+        updated = row.get("time_updated") or row.get("time_created")
+        when = parse_iso_time(updated) if updated else None
+        # Timestamps have millisecond resolution, so the stored size is included to catch
+        # most same-millisecond rewrites. A same-size rewrite within that millisecond is missed.
+        etag = ":".join(
+            str(x or 0)
+            for x in (
+                schema.name,
+                updated,
+                row["mn"],
+                row["mu"],
+                row["ms"],
+                row["pn"],
+                row["pu"],
+                row["ps"],
+            )
+        )
+        return SessionRef(
+            session_id=str(row["id"]),
+            agent=agent,
+            parent_session_id=as_str(row.get("parent_id")) or None,
+            etag=etag,
+            modified_at=when.timestamp() if when else None,
+            size=(row["ms"] or 0) + (row["ps"] or 0),
+            extra={"db_path": str(self.path), "schema": schema.name},
+            backing_files=tuple(
+                self.path.with_name(self.path.name + sfx)
+                for sfx in ("", "-wal", "-shm", "-journal")
+            ),
         )
 
-    candidates: list[Path] = []
-    seen_dirs: set[str] = set()
-    for root in roots:
-        # Allow symlinked explicit $XDG_DATA_HOME/opencode roots while deduping by realpath.
-        if root.is_dir() and (rp := _safe_realpath(root)) is not None and rp not in seen_dirs:
-            seen_dirs.add(rp)
-            candidates.extend(_scan_dir_for_dbs(root))
-    return _dedup_existing_files(candidates)
+    def load(self, sid: str, schema: _Schema) -> OpenCodeSessionPayload:
+        row = self.conn.execute(f"SELECT * FROM {schema.session} WHERE id = ?", (sid,)).fetchone()
+        if row is None:
+            raise FileNotFoundError(f"OpenCode session {sid!r} not found.")
+        sess = dict(row)
+        is_v2 = schema is _V2
+        parts: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if schema.part in self.tables:
+            order = "ordinal" if is_v2 else "id"
+            for prow in self.conn.execute(
+                f"SELECT * FROM {schema.part} WHERE session_id = ? ORDER BY {order}", (sid,)
+            ):
+                if part := _json(prow["data"]):
+                    parts[prow["message_id"]].append(part)
+        messages: list[dict[str, Any]] = []
+        order = "seq" if is_v2 else "time_created, id"
+        for mrow in self.conn.execute(
+            f"SELECT * FROM {schema.message} WHERE session_id = ? ORDER BY {order}", (sid,)
+        ):
+            data = {**_json(mrow["data"]), "id": mrow["id"]}
+            if is_v2:
+                data["type"] = mrow["type"]
+                if data["type"] == "assistant":
+                    data["content"] = parts.get(mrow["id"], []) + list(as_seq(data.get("content")))
+                self._hydrate(data)
+                messages.append(data)
+            else:
+                messages.append({"info": data, "parts": parts.get(mrow["id"], [])})
+        return OpenCodeSessionPayload(
+            schema.name,
+            _session_info(sess, is_v2),
+            messages,
+            vcs=self._vcs(sess.get("project_id")),
+            root_id=self._root(sid, schema),
+        )
+
+    def _root(self, sid: str, schema: _Schema) -> str:
+        seen = {sid}
+        while True:
+            row = self.conn.execute(
+                f"SELECT parent_id FROM {schema.session} WHERE id = ?", (sid,)
+            ).fetchone()
+            parent = as_str(row["parent_id"]) if row else ""
+            if not parent or parent in seen:
+                return sid
+            seen.add(parent)
+            sid = parent
+
+    def _vcs(self, project_id: Any) -> dict[str, Any] | None:
+        if not project_id or "project" not in self.tables:
+            return None
+        row = self.conn.execute("SELECT * FROM project WHERE id = ?", (project_id,)).fetchone()
+        proj = dict(row) if row else {}
+        if system := as_str(proj.get("vcs")):
+            return {"system": system, "root_dir": as_str(proj.get("worktree"))}
+        return None
+
+    def _hydrate(self, msg: dict[str, Any]) -> None:
+        files = list(as_seq(msg.get("files")))
+        for part in as_seq(msg.get("content")):
+            state = part.get("state") if isinstance(part, dict) else None
+            if isinstance(state, dict):
+                files.extend(as_seq(state.get("content")))
+        for item in files:
+            if (
+                isinstance(item, dict)
+                and (ref := MEDIA_REF_RE.match(as_str(item.get("uri"))))
+                and (data := self._blob(ref.group(1)))
+            ):
+                item["data"] = data
+
+    def _blob(self, digest: str) -> str:
+        if digest not in self.blobs:
+            raw = b""
+            with suppress(OSError):
+                raw = (self.path.parent / "blobs" / digest).read_bytes()
+            if not raw and "blob" in self.tables:
+                row = self.conn.execute(
+                    "SELECT data FROM blob WHERE hash = ?", (digest,)
+                ).fetchone()
+                if row and isinstance(row["data"], bytes):
+                    raw = row["data"]
+            self.blobs[digest] = base64.b64encode(raw).decode("ascii")
+        return self.blobs[digest]
+
+
+def _session_info(row: dict[str, Any], is_v2: bool) -> dict[str, Any]:
+    """Rebuild the ``Session.Info`` shape OpenCode exports from a session row."""
+    fields = {
+        "id": "id",
+        "project_id": "projectID",
+        "parent_id": "parentID",
+        "title": "title",
+        "agent": "agent",
+    }
+    if is_v2:
+        fields |= {"path": "subpath", "idle_outcome": "outcome"}
+    else:
+        fields |= {"slug": "slug", "version": "version", "directory": "directory", "path": "path"}
+    info: dict[str, Any] = {key: str(row[col]) for col, key in fields.items() if row.get(col)}
+    if model := _json(row.get("model")):
+        info["model"] = model
+    if is_v2:
+        info["location"] = {"directory": row.get("directory") or ""}
+        if row.get("fork_session_id") and (boundary := _json(row.get("fork_boundary"))):
+            info["fork"] = {"sessionID": str(row["fork_session_id"]), "boundary": boundary}
+    elif row.get("share_url"):
+        info["share"] = {"url": str(row["share_url"])}
+    info["time"] = {
+        key: row[col]
+        for key in ("created", "updated", "busy", "idle")
+        if row.get(col := f"time_{key}") is not None
+    }
+    return info
 
 
 class OpenCodeStoreSession:
-    """Open read-only SQLite :class:`StoreSession` over one or more ``opencode.db`` files."""
+    """Open read-only :class:`StoreSession` over OpenCode databases and export files."""
 
     def __init__(
         self,
         db_paths: Sequence[Path],
         *,
         agent: str = AGENT_NAME,
-        explicit_single_db: bool = False,
+        explicit: bool = False,
+        files: Sequence[SessionRef] = (),
+        adapter: Any = None,
     ) -> None:
-        self._agent = agent
-        self._db_paths = list(db_paths)
-        self._explicit_single_db = explicit_single_db
-        self._conns: dict[str, tuple[sqlite3.Connection, set[str]]] = {}
-        self._columns: dict[tuple[str, str], set[str]] = {}
-        self._session_index: dict[str, tuple[str, str]] = {}
-        self._allowed_keys: frozenset[str] | None = None
+        self._agent, self._explicit, self._adapter = agent, explicit, adapter
+        self._paths = {os.path.realpath(p): Path(os.path.realpath(p)) for p in db_paths}
+        self._files = list(files)
+        self._dbs: dict[str, _Database] = {}
+        self._children: dict[tuple[str, str], dict[str, str]] = {}
 
-    def _get_conn(self, db_key: str) -> tuple[sqlite3.Connection, set[str]]:
-        entry = self._conns.get(db_key)
-        if entry is None:
-            conn = _connect_readonly(Path(db_key))
-            try:
-                rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                tables = {str(r["name"]) for r in rows}
-            except BaseException:
-                with suppress(sqlite3.Error):
-                    conn.close()
-                raise
-            entry = (conn, tables)
-            self._conns[db_key] = entry
-        return entry
-
-    def _get_columns(self, conn: sqlite3.Connection, db_key: str, table: str) -> set[str]:
-        key = (db_key, table)
-        if (cols := self._columns.get(key)) is None:
-            rows = conn.execute(f"PRAGMA table_info({_qi(table)})").fetchall()
-            cols = self._columns[key] = {str(r["name"]) for r in rows}
-        return cols
+    def _db(self, key: str) -> _Database:
+        if key not in self._dbs:
+            self._dbs[key] = _Database(self._paths[key])
+        return self._dbs[key]
 
     def discover(self) -> list[SessionRef]:
-        """Discover V2 and V1 OpenCode sessions across opened DBs, sorted newest-first."""
-        best: dict[str, _DiscoveredSession] = {}
-        for db_path in self._db_paths:
+        """Discover OpenCode sessions, newest first."""
+        best: dict[str, SessionRef] = {}
+        for key, path in self._paths.items():
             try:
-                db_key = _safe_realpath(db_path) or str(db_path.resolve())
-                conn, tables = self._get_conn(db_key)
-            except (sqlite3.Error, OSError, RuntimeError) as exc:
-                if self._explicit_single_db:
+                refs = self._db(key).discover(self._agent)
+            except sqlite3.Error as exc:
+                if self._explicit:
                     raise ValueError(
-                        f"Failed to read OpenCode SQLite database {db_path}: {exc}"
+                        f"Failed to read OpenCode SQLite database {path}: {exc}"
                     ) from exc
                 continue
-            for spec in _SCHEMA_SPECS:
-                if spec.sess_tbl in tables and spec.msg_tbl in tables:
-                    try:
-                        self._discover_schema(conn, db_key, tables, spec, best)
-                    except sqlite3.Error as exc:
-                        if self._explicit_single_db:
-                            raise ValueError(
-                                f"Failed to read OpenCode SQLite database {db_path}: {exc}"
-                            ) from exc
-        self._session_index = {sid: (d.db_key, d.schema) for sid, d in best.items()}
-        refs = [d.ref for d in best.values()]
+            for ref in refs:
+                prev = best.get(ref.session_id)
+                if prev is None or (ref.modified_at or 0) > (prev.modified_at or 0):
+                    best[ref.session_id] = ref
+        refs = [*best.values(), *self._files]
         refs.sort(key=lambda r: (r.modified_at or 0.0, r.session_id), reverse=True)
         return refs
-
-    def _discover_schema(
-        self,
-        conn: sqlite3.Connection,
-        db_key: str,
-        tables: set[str],
-        spec: _SchemaSpec,
-        best: dict[str, _DiscoveredSession],
-    ) -> None:
-        msg_cols = self._get_columns(conn, db_key, spec.msg_tbl)
-        if not spec.req_msg_cols.issubset(msg_cols):
-            return
-        sess_cols = self._get_columns(conn, db_key, spec.sess_tbl)
-        wanted = [c for c in spec.discover_cols if c in sess_cols]
-        if "id" not in wanted:
-            return
-        rk = set(wanted)
-        part_cols = (
-            self._get_columns(conn, db_key, spec.part_tbl) if spec.part_tbl in tables else set()
-        )
-        has_parts = spec.req_part_cols.issubset(part_cols)
-        has_msg_upd = "time_updated" in msg_cols
-        has_part_upd = has_parts and "time_updated" in part_cols
-
-        select_cols = [*(f"s.{_qi(c)}" for c in wanted)]
-        joins: list[str] = []
-        agg_specs = [(spec.msg_tbl, "m", "_msg", has_msg_upd)]
-        if has_parts:
-            agg_specs.append((spec.part_tbl, "p", "_part", has_part_upd))
-        for tbl, alias, prefix, has_upd in agg_specs:
-            select_cols.append(f"COALESCE({alias}.cnt, 0) AS {prefix}_count")
-            upd_agg = ""
-            if has_upd:
-                select_cols.append(f"COALESCE({alias}.max_upd, 0) AS {prefix}_max_upd")
-                upd_agg = ", MAX(time_updated) AS max_upd"
-            joins.append(
-                f"LEFT JOIN (SELECT session_id, COUNT(*) AS cnt{upd_agg} "
-                f"FROM {_qi(tbl)} GROUP BY session_id) {alias} ON {alias}.session_id = s.id"
-            )
-        query = f"SELECT {', '.join(select_cols)} FROM {_qi(spec.sess_tbl)} s {' '.join(joins)}"
-        schema_rank = 2 if spec.schema == "v2" else 1
-        for row in conn.execute(query).fetchall():
-            sid = str(row["id"] or "").strip()
-            msg_count = int(row["_msg_count"] or 0)
-            if not sid or msg_count == 0:
-                continue
-            t_upd = row["time_updated"] if "time_updated" in rk else None
-            mod = _epoch_ms_to_sec(t_upd) or _epoch_ms_to_sec(
-                row["time_created"] if "time_created" in rk else None
-            )
-            rank = (mod or 0.0, schema_rank)
-            if (prev := best.get(sid)) is not None and rank <= prev.rank:
-                continue
-            extra: dict[str, Any] = {"db_path": db_key, "schema": spec.schema}
-            for col in ("title", "directory"):
-                if col in rk and row[col]:
-                    extra[col] = str(row[col])
-            if "fork_session_id" in rk and (fork_sid := str(row["fork_session_id"] or "").strip()):
-                extra["fork_session_id"] = fork_sid
-            parent_id = str(row["parent_id"] or "").strip() or None if "parent_id" in rk else None
-            part_count = int(row["_part_count"] or 0) if has_parts else 0
-            msg_max_upd = row["_msg_max_upd"] if has_msg_upd else 0
-            part_max_upd = row["_part_max_upd"] if has_part_upd else 0
-            best[sid] = _DiscoveredSession(
-                rank=rank,
-                ref=SessionRef(
-                    session_id=sid,
-                    agent=self._agent,
-                    parent_session_id=parent_id,
-                    etag=(
-                        f"{spec.schema}:{t_upd or 0}:{msg_count}:"
-                        f"{part_count}:{msg_max_upd or 0}:{part_max_upd or 0}"
-                    ),
-                    modified_at=mod,
-                    size=None,
-                    path=None,
-                    extra=extra,
-                ),
-                db_key=db_key,
-                schema=spec.schema,
-            )
-
-    def _load_project_vcs(
-        self, conn: sqlite3.Connection, db_key: str, tables: set[str], project_id: str
-    ) -> dict[str, Any] | None:
-        if not project_id or "project" not in tables:
-            return None
-        cols = self._get_columns(conn, db_key, "project")
-        if "id" not in cols:
-            return None
-        wanted = [c for c in ("vcs", "worktree") if c in cols]
-        if not wanted:
-            return None
-        row = conn.execute(
-            f"SELECT {', '.join(_qi(c) for c in wanted)} FROM project WHERE id = ?", (project_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        vcs_sys = str(row["vcs"]).strip() if "vcs" in wanted and row["vcs"] else ""
-        if not vcs_sys:
-            return None
-        vcs: dict[str, Any] = {"system": vcs_sys}
-        if "worktree" in wanted and row["worktree"]:
-            vcs["root_dir"] = str(row["worktree"])
-        return vcs
-
-    def _load_session_info(
-        self, conn: sqlite3.Connection, db_key: str, session_id: str, spec: _SchemaSpec
-    ) -> dict[str, Any]:
-        is_v2 = spec.schema == "v2"
-        cols = self._get_columns(conn, db_key, spec.sess_tbl)
-        wanted = [c for c in spec.info_cols if c in cols]
-        if "id" not in wanted:
-            raise FileNotFoundError(
-                f"OpenCode {spec.schema.upper()} session table missing 'id' column."
-            )
-        row = conn.execute(
-            f"SELECT {', '.join(_qi(c) for c in wanted)} FROM {_qi(spec.sess_tbl)} WHERE id = ?",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            raise FileNotFoundError(
-                f"OpenCode {spec.schema.upper()} session {session_id!r} not found."
-            )
-        rk = set(wanted)
-        info: dict[str, Any] = {"id": session_id}
-        field_map: list[tuple[str, str]] = [
-            ("project_id", "projectID"),
-            ("parent_id", "parentID"),
-            *((k, k) for k in _SCALAR_FIELDS),
-        ]
-        if is_v2:
-            field_map.extend((("path", "subpath"), ("idle_outcome", "outcome")))
-        else:
-            field_map.append(("directory", "directory"))
-        for col, key in field_map:
-            if col in rk and row[col]:
-                info[key] = str(row[col])
-        if is_v2 and "fork_session_id" in rk and row["fork_session_id"]:
-            fork_obj: dict[str, Any] = {"sessionID": str(row["fork_session_id"])}
-            if "fork_boundary" in rk and (raw_fb := row["fork_boundary"]):
-                if fb := _parse_json_dict(raw_fb):
-                    fork_obj["boundary"] = fb
-                elif isinstance(raw_fb, str) and raw_fb.strip():
-                    fork_obj["boundary"] = raw_fb.strip()
-            info["fork"] = fork_obj
-        if is_v2 and "directory" in rk and row["directory"]:
-            loc: dict[str, Any] = {"directory": str(row["directory"])}
-            if "workspace_id" in rk and row["workspace_id"]:
-                loc["workspaceID"] = str(row["workspace_id"])
-            info["location"] = loc
-        if "model" in rk and row["model"] and (model := _parse_json_dict(row["model"])):
-            info["model"] = model
-        if time_obj := {
-            k: row[c]
-            for c, k in (("time_created", "created"), ("time_updated", "updated"))
-            if c in rk and row[c] is not None
-        }:
-            info["time"] = time_obj
-        return info
-
-    def _load_payload(
-        self, conn: sqlite3.Connection, db_key: str, tables: set[str], session_id: str, schema: str
-    ) -> OpenCodeSessionPayload:
-        spec = _SPEC_BY_SCHEMA[schema]
-        is_v2 = schema == "v2"
-        started_tx = False
-        if not conn.in_transaction:
-            conn.execute("BEGIN")
-            started_tx = True
-        try:
-            info = self._load_session_info(conn, db_key, session_id, spec)
-            msg_cols = (
-                self._get_columns(conn, db_key, spec.msg_tbl) if spec.msg_tbl in tables else set()
-            )
-            if not spec.req_msg_cols.issubset(msg_cols):
-                raise FileNotFoundError(
-                    f"OpenCode {schema.upper()} {spec.msg_tbl} missing required columns "
-                    f"for {session_id!r}."
-                )
-
-            parts_by_msg: dict[str, list[dict[str, Any]]] = {}
-            if spec.part_tbl in tables and spec.req_part_cols.issubset(
-                self._get_columns(conn, db_key, spec.part_tbl)
-            ):
-                part_sql = (
-                    "SELECT message_id, ordinal, data FROM session_part "
-                    "WHERE session_id = ? ORDER BY message_id ASC, ordinal ASC"
-                    if is_v2
-                    else "SELECT id, message_id, data FROM part "
-                    "WHERE session_id = ? ORDER BY message_id ASC, id ASC"
-                )
-                for prow in conn.execute(part_sql, (session_id,)).fetchall():
-                    if not (pdict := _parse_json_dict(prow["data"])):
-                        continue
-                    if not is_v2:
-                        pdict.setdefault("id", str(prow["id"]))
-                        pdict.setdefault("messageID", str(prow["message_id"]))
-                        pdict.setdefault("sessionID", session_id)
-                    parts_by_msg.setdefault(str(prow["message_id"]), []).append(pdict)
-
-            order_clause = (
-                "(seq IS NULL) ASC, seq ASC, time_created ASC, id ASC"
-                if (is_v2 and "seq" in msg_cols)
-                else "time_created ASC, id ASC"
-            )
-            msg_sql = (
-                f"SELECT id, type, time_created, data FROM session_message "
-                f"WHERE session_id = ? ORDER BY {order_clause}"
-                if is_v2
-                else "SELECT id, time_created, data FROM message "
-                "WHERE session_id = ? ORDER BY time_created ASC, id ASC"
-            )
-            messages: list[dict[str, Any]] = []
-            for mrow in conn.execute(msg_sql, (session_id,)).fetchall():
-                mid, parsed = str(mrow["id"]), _parse_json_dict(mrow["data"])
-                if mrow["time_created"] is not None:
-                    raw_time = parsed.get("time")
-                    if not isinstance(raw_time, Mapping):
-                        parsed["time"] = {"created": mrow["time_created"]}
-                    elif raw_time.get("created") is None:
-                        parsed["time"] = {**raw_time, "created": mrow["time_created"]}
-                if is_v2:
-                    mtype = str(mrow["type"] or parsed.get("type") or "")
-                    parsed["id"], parsed["type"] = mid, mtype
-                    if mtype.lower() == "assistant":
-                        inline = parsed.get("content")
-                        inline_list = (
-                            [dict(x) for x in inline if isinstance(x, Mapping)]
-                            if isinstance(inline, list)
-                            else []
-                        )
-                        split = parts_by_msg.get(mid, [])
-                        parsed["content"] = split or inline_list
-                    messages.append(parsed)
-                else:
-                    parsed.setdefault("id", mid)
-                    parsed.setdefault("sessionID", session_id)
-                    messages.append({"info": parsed, "parts": parts_by_msg.get(mid, [])})
-
-            vcs = self._load_project_vcs(conn, db_key, tables, str(info.get("projectID") or ""))
-            return OpenCodeSessionPayload(
-                schema_version=schema, info=info, messages=messages, vcs=vcs
-            )
-        finally:
-            if started_tx and conn.in_transaction:
-                with suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
 
     def iter_events(
         self, ref: SessionRef, *, options: ConvertOptions | None = None
     ) -> Iterator[dict[str, Any]]:
-        """Read ``ref`` from SQLite (read-only) and yield ATIF v2.0 ``EventRecord`` dicts."""
+        """Yield ATIF v2.0 ``EventRecord`` dicts for ``ref``."""
         opts = options or ConvertOptions()
-        target = self._session_index.get(ref.session_id)
-        if target is None:
-            extra = ref.extra if isinstance(ref.extra, Mapping) else {}
-            db_hint, schema_hint = str(extra.get("db_path") or ""), str(extra.get("schema") or "")
-            if self._allowed_keys is None:
-                self._allowed_keys = frozenset(
-                    rp for p in self._db_paths if (rp := _safe_realpath(p)) is not None
-                )
-            if db_hint and db_hint in self._allowed_keys and schema_hint in _SPEC_BY_SCHEMA:
-                target = (db_hint, schema_hint)
-            else:
-                self.discover()
-                target = self._session_index.get(ref.session_id)
-        if target is None:
-            raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
-        db_key, schema = target
+        if ref.path is not None and self._adapter is not None:
+            if opts.filename is None:
+                opts = replace(opts, filename=str(ref.path))
+            with ref.path.open("rb") as fh:
+                yield from self._adapter.iter_events(fh, options=opts)
+            return
+        key, schema = self._locate(ref)
         try:
-            conn, tables = self._get_conn(db_key)
-            payload = self._load_payload(conn, db_key, tables, ref.session_id, schema)
+            db = self._db(key)
+            db.conn.execute("BEGIN")
+            try:
+                payload = db.load(ref.session_id, schema)
+                if parent := as_str(payload.info.get("parentID")):
+                    payload.parent_action_id = self._child_actions(db, schema, parent).get(
+                        ref.session_id, ""
+                    )
+            finally:
+                if db.conn.in_transaction:
+                    db.conn.execute("ROLLBACK")
         except sqlite3.Error as exc:
-            raise ValueError(f"Failed to read OpenCode SQLite database {db_key}: {exc}") from exc
+            raise ValueError(f"Failed to read OpenCode SQLite database {key}: {exc}") from exc
         yield from translate_opencode_session_to_atif_events(
             payload, session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
         )
 
+    def _locate(self, ref: SessionRef) -> tuple[str, _Schema]:
+        for candidate in (ref, None):
+            if candidate is None:
+                candidate = next(
+                    (r for r in self.discover() if r.session_id == ref.session_id), ref
+                )
+            key, schema = candidate.extra.get("db_path"), candidate.extra.get("schema")
+            if key in self._paths and schema in _SCHEMAS:
+                return key, _SCHEMAS[schema]
+        raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
+
+    def _child_actions(self, db: _Database, schema: _Schema, parent: str) -> dict[str, str]:
+        cache = (str(db.path), parent)
+        if cache not in self._children:
+            try:
+                events = translate_opencode_session_to_atif_events(db.load(parent, schema))
+            except FileNotFoundError:
+                events = []
+            self._children[cache] = child_action_ids(events)
+        return self._children[cache]
+
     def close(self) -> None:
-        """Close all open read-only SQLite connections."""
-        for conn, _ in self._conns.values():
-            with suppress(sqlite3.Error):
-                conn.close()
-        self._conns.clear()
-        self._columns.clear()
-        self._session_index.clear()
-        self._allowed_keys = None
+        """Close every open read-only connection."""
+        for db in self._dbs.values():
+            db.close()
+        self._dbs.clear()
+        self._children.clear()
 
 
-__all__ = ["OpenCodeStoreSession", "resolve_opencode_db_paths"]
+__all__ = [
+    "OpenCodeStoreSession",
+    "find_export_files",
+    "resolve_opencode_db_paths",
+    "resolved_locations",
+]

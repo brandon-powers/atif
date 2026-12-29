@@ -854,18 +854,11 @@ def test_adapters_zero_dep_and_convert_requires_pydantic(tmp_path: Path) -> None
     from contextlib import closing
 
     with closing(sqlite3.connect(oc_db)) as conn:
-        conn.executescript(
-            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_created INTEGER);"
-            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, "
-            "type TEXT, time_created INTEGER, data TEXT);"
-            "INSERT INTO session_v2 VALUES ('ses_np', 1730282400000);"
-            "INSERT INTO session_message VALUES ('m1', 'ses_np', 'user', 1730282400000, "
-            '\'{"text":"hi"}\');'
-        )
-        conn.commit()
+        fixture = Path(__file__).parent / "adapters/fixtures/opencode/captures/v2_media_db.sql"
+        conn.executescript(fixture.read_text(encoding="utf-8"))
     with atif.adapters.open_store("opencode", location=oc_db) as store:
         refs = store.discover()
-        assert [r.session_id for r in refs] == ["ses_np"]
+        assert len(refs) == 1
         assert any("step" in r.get("event", {}) for r in store.iter_events(refs[0]))
         if not HAS_PYDANTIC:
             with pytest.raises(MissingExtraError) as store_exc:

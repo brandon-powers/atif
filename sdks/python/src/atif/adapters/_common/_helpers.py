@@ -248,7 +248,7 @@ def parse_json_or_jsonl(
             pass
 
     parsed_lines: list[dict[str, Any]] = []
-    for ln in text.splitlines():
+    for ln in text.split("\n"):
         s = ln.strip()
         if not s:
             continue
@@ -259,6 +259,39 @@ def parse_json_or_jsonl(
         except (ValueError, RecursionError):
             continue
     return None, parsed_lines, c_hash
+
+
+def is_opencode_export(obj: Any) -> bool:
+    """Return ``True`` for an OpenCode ``{info, messages}`` session export."""
+    if not isinstance(obj, Mapping) or "schema_version" in obj:
+        return False
+    info, messages = obj.get("info"), obj.get("messages")
+    if not isinstance(info, Mapping) or not isinstance(messages, list):
+        return False
+    time_obj = info.get("time")
+    has_time = isinstance(time_obj, Mapping) and parse_iso_time(time_obj.get("created"))
+    if str(info.get("id") or "").startswith("ses") and (
+        not messages
+        or (has_time and any(k in info for k in ("projectID", "directory", "location")))
+    ):
+        return True
+    for msg in messages[:8]:
+        if not isinstance(msg, Mapping):
+            continue
+        v1, v2_time = msg.get("info"), msg.get("time")
+        if isinstance(v1, Mapping) and isinstance(msg.get("parts"), list):
+            if v1.get("role") in ("user", "assistant") and (
+                "sessionID" in v1 or str(v1.get("id") or "").startswith("msg_")
+            ):
+                return True
+        elif (
+            isinstance(msg.get("type"), str)
+            and isinstance(v2_time, Mapping)
+            and "created" in v2_time
+            and str(msg.get("id") or "").startswith("msg_")
+        ):
+            return True
+    return False
 
 
 def _ns_to_utc_datetime(ns: int) -> dt.datetime | None:

@@ -12,583 +12,684 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ATIF v2.0 event translator for OpenCode sessions (V2, V1 legacy, and ``run --format json``)."""
+
+"""Translate OpenCode sessions into ATIF-E events."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
-from atif.adapters._common._helpers import EPOCH_ISO, fallback_id, parse_iso_time, safe_optional_int
+from atif.adapters._common._helpers import fallback_id, format_iso, parse_iso_time
 
-from .builder import (
-    AGENT_NAME,
-    OPENCODE_EXT_NAMESPACE,
-    _OpenCodeEventBuilder,
-    clamp_end_time,
-    duration_ms_from_epoch,
-    duration_ms_from_iso,
-)
+from .actions import SHELL_TOOLS
+from .builder import AGENT_NAME, NO_MODEL, OPENCODE_EXT_NAMESPACE, Builder, Turn, location_dir
 from .norm import (
+    append_text,
     as_mapping,
     as_seq,
-    convert_opencode_file_part,
-    extract_model_tuple,
+    as_str,
+    duration_ms,
+    error_stop_reason,
     extract_opencode_metrics,
+    file_part,
+    later_time,
+    metadata_failure,
+    model_tuple,
+    nn_int,
     normalize_error_info,
+    outcome_status,
 )
 from .parser import OpenCodeSessionPayload, parse_opencode_stream
-from .turn_state import _TurnAccumulator, append_text_part
+
+_V2_STEP_TYPES = frozenset(
+    {"user", "assistant", "synthetic", "system", "skill", "shell", "compaction"}
+)
+_V1_USER_SHELL = "The following tool was executed by the user"
+_V1_TASK_RESULT = re.compile(r'^<task id="(ses[\w-]+)" state="(completed|error)">')
 
 
-def _turn_time_bounds(
-    builder: _OpenCodeEventBuilder,
-    turn_parts: Sequence[Mapping[str, Any]],
-    step_finish: Mapping[str, Any] | None,
-    fallback_end: str = "",
-) -> tuple[str, str]:
-    best_start, best_start_dt, best_end = "", None, fallback_end
-    for part in turn_parts:
-        p_time, st_time = (
-            as_mapping(part.get("time")),
-            as_mapping(as_mapping(part.get("state")).get("time")),
-        )
-        for raw in (p_time.get("start"), st_time.get("start")):
-            if raw is not None and (cand := builder.observe_ts(raw)):
-                cand_dt = parse_iso_time(cand)
-                if best_start_dt is None or (cand_dt is not None and cand_dt < best_start_dt):
-                    best_start, best_start_dt = cand, cand_dt
-        for raw in (p_time.get("end"), st_time.get("end")):
-            if raw is not None and (cand := builder.observe_ts(raw)):
-                best_end = clamp_end_time(best_end, cand) if best_end else cand
-    if step_finish is not None:
-        sf_time = as_mapping(step_finish.get("time"))
-        for raw in (sf_time.get("end"), sf_time.get("completed")):
-            if raw is not None and (cand := builder.observe_ts(raw)):
-                best_end = clamp_end_time(best_end, cand) if best_end else cand
-    return best_start, best_end
+def _maps(items: Any) -> list[Mapping[str, Any]]:
+    return [item for item in as_seq(items) if isinstance(item, Mapping)]
 
 
-def _translate_v2_shell(
-    builder: _OpenCodeEventBuilder, msg: Mapping[str, Any], ts: str, time_obj: Mapping[str, Any]
-) -> None:
-    if not (cmd := str(msg.get("command") or "").strip()):
-        return
-    builder.ensure_header(ts)
-    shell_status = str(msg.get("status") or "").strip().lower()
-    ec = safe_optional_int(msg.get("exit"))
-    out_raw = msg.get("output")
-    out_text = (
-        out_raw
-        if isinstance(out_raw, str)
-        else str(as_mapping(out_raw).get("text") or as_mapping(out_raw).get("output") or "")
+def _text(val: Any) -> str:
+    return val if isinstance(val, str) else ""
+
+
+def _when(val: Any) -> datetime | None:
+    return parse_iso_time(val) if val else None
+
+
+def _part_start(part: Mapping[str, Any]) -> datetime | None:
+    time = as_mapping(part.get("time"))
+    state_time = as_mapping(as_mapping(part.get("state")).get("time"))
+    return _when(
+        time.get("start") or time.get("ran") or time.get("created") or state_time.get("start")
     )
-    synth_state: dict[str, Any] = {"input": {"command": cmd}, "time": time_obj}
-    if out_text:
-        synth_state["output"] = out_text
-    if ec is not None:
-        synth_state["metadata"] = {"exit": ec}
-    if shell_status == "running":
-        synth_state["status"] = "running"
-    elif shell_status in (
-        "timeout",
-        "killed",
-        "error",
-        "failed",
-        "aborted",
-        "cancelled",
-        "canceled",
-    ):
-        synth_state["status"] = "error"
-        synth_state["error"] = {"type": shell_status, "message": f"Shell command {shell_status}"}
-    elif shell_status in ("", "completed", "exited", "done", "ok", "succeeded"):
-        synth_state["status"] = "completed"
-    else:
-        synth_state["status"] = shell_status
-    decl, comp_patch, comp_ts = builder.prepare_tool_pair(
-        raw_call_id=str(msg.get("shellID") or msg.get("id") or ""),
-        tool_name="shell",
-        state=synth_state,
-        fallback_ts=ts,
-        omit_unknown_errored=True,
+
+
+def _inference_end(parts: Sequence[Mapping[str, Any]], end: Any) -> Any:
+    """Estimate when generation ended for layouts without a ``streamed`` timestamp."""
+    if not any(p.get("type") == "tool" for p in parts):
+        return end
+    marks = [
+        t
+        for p in parts
+        if (t := _when(as_mapping(p.get("time")).get("end")) or _part_start(p)) is not None
+    ]
+    return max(marks) if marks else end
+
+
+def _metrics(
+    b: Builder, src: Mapping[str, Any], *, settled: bool = True, **extra: Any
+) -> dict[str, Any] | None:
+    cost = src.get("cost")
+    tokens = as_mapping(src.get("tokens"))
+    if cost is None and settled:
+        # OpenCode leaves unbilled calls without a cost and omits them from the session total.
+        cost = 0
+    return extract_opencode_metrics(
+        tokens or None, cost=cost, legacy_inclusive_output=b.legacy_output, **extra
     )
-    step: dict[str, Any] = {
-        "source": "user",
-        "content": [
-            {"type": "text", "text": f"!{cmd}"},
-            {"type": "action", "action_id": decl["action_id"]},
-        ],
-        "actions": [decl],
-    }
-    if ts:
-        step["start_time"] = ts
-    builder.clear_terminal_state()
-    builder.emit("oc-shell-step", ts, step=step)
-    if comp_patch is not None:
-        builder.emit("oc-shell-res", comp_ts, action=comp_patch)
 
 
-def _translate_v2_messages(
-    builder: _OpenCodeEventBuilder, messages: Sequence[Mapping[str, Any]]
-) -> None:
+def _v2_retries(attempt: Any) -> int:
+    # V2 numbers the first retry as attempt 2.
+    return max(0, (nn_int(attempt) or 0) - 1)
+
+
+def _media(items: Any) -> list[dict[str, Any]]:
+    return [part for item in _maps(items) if (part := file_part(item))]
+
+
+def _seed_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
+    """Recover the model, agent, and directory the session started with."""
+    model, role, cwd = NO_MODEL, "", ""
     for msg in messages:
-        mtype = str(msg.get("type") or "").lower()
-        time_obj = as_mapping(msg.get("time"))
-        ts = builder.observe_ts(time_obj.get("created"))
-
-        if mtype == "user":
-            builder.ensure_header(ts)
-            builder.clear_terminal_state()
-            content: list[dict[str, Any]] = []
-            if isinstance(msg.get("text"), str) and msg["text"]:
-                content.append({"type": "text", "text": msg["text"]})
-            for fitem in as_seq(msg.get("files")):
-                if isinstance(fitem, Mapping) and (part := convert_opencode_file_part(fitem)):
-                    content.append(part)
-            builder.emit_instant_step(
-                "oc-user", ts, source="user", content=content or [{"type": "text", "text": ""}]
+        kind = msg.get("type")
+        if kind == "model-switched" and not model[0]:
+            prev = model_tuple(msg.get("previous"))
+            model = prev if prev[0] else model_tuple(msg.get("model"))
+        elif kind == "agent-switched" and not role:
+            role = as_str(msg.get("previous")) or as_str(msg.get("agent"))
+        elif kind == "location-switched" and not cwd:
+            cwd = location_dir(as_mapping(msg.get("previous")).get("location")) or location_dir(
+                msg.get("location")
             )
-        elif mtype == "assistant":
-            mid, pid, var = extract_model_tuple(msg.get("model"))
-            role = str(msg.get("agent") or "").strip()
-            builder.ensure_header(ts, model_id=mid, provider_id=pid, variant=var, agent_role=role)
-            acc = _TurnAccumulator()
-            for item in as_seq(msg.get("content")):
-                if isinstance(item, Mapping):
-                    acc.add_part(builder, item, ts)
-            raw_err = msg.get("error")
-            raw_retry = safe_optional_int(as_mapping(msg.get("retry")).get("attempt"))
-            retry_count = (
-                (raw_retry if raw_retry is not None and raw_retry > 0 else None)
-                or acc.retry_count
-                or None
-            )
-            # Note: V2 `completed - created` spans the assistant turn including tool wall time.
-            metrics = extract_opencode_metrics(
-                as_mapping(msg.get("tokens")) or None,
-                cost=msg.get("cost"),
-                duration_ms=duration_ms_from_epoch(
-                    time_obj.get("created"), time_obj.get("completed")
-                ),
-                time_to_first_token_ms=duration_ms_from_epoch(
-                    time_obj.get("created"), time_obj.get("firstToken")
-                ),
-                retry_count=retry_count,
-            )
-            end_ts = builder.observe_ts(time_obj.get("completed")) or ts
-            builder.emit_agent_step(
-                acc,
-                start_ts=ts,
-                end_ts=end_ts,
-                role=role,
-                model_tuple=(mid, pid, var),
-                finish=msg.get("finish"),
-                err_info=normalize_error_info(raw_err),
-                raw_error=raw_err,
-                metrics=metrics,
-                response_id=str(msg.get("id") or ""),
-                extensions={OPENCODE_EXT_NAMESPACE: {"patches": acc.patches}}
-                if acc.patches
-                else None,
-            )
-            for comp_trigger, comp_ts in acc.deferred_compactions:
-                builder.emit_compaction(end_ts or comp_ts or ts, trigger=comp_trigger)
-        elif mtype in ("system", "synthetic", "skill"):
-            if not (text := str(msg.get("text") or "")).strip():
-                continue
-            builder.ensure_header(ts)
-            exts: dict[str, Any] | None = None
-            if mtype != "system":
-                ext_data: dict[str, Any] = {"message_type": mtype}
-                for src_k, dst_k in (
-                    (("skill", "skill_id"), ("name", "skill_name"))
-                    if mtype == "skill"
-                    else (("description", "description"),)
-                ):
-                    if msg.get(src_k):
-                        ext_data[dst_k] = str(msg[src_k])
-                if (
-                    mtype == "synthetic"
-                    and isinstance(meta := msg.get("metadata"), Mapping)
-                    and meta
-                ):
-                    ext_data["metadata"] = dict(meta)
-                exts = {OPENCODE_EXT_NAMESPACE: ext_data}
-            builder.emit_instant_step(
-                f"oc-{mtype}",
-                ts,
-                source="system",
-                content=[{"type": "text", "text": text}],
-                extensions=exts,
-            )
-        elif mtype == "shell":
-            _translate_v2_shell(builder, msg, ts, time_obj)
-        elif mtype == "compaction":
-            comp_status = str(msg.get("status") or "").strip().lower()
-            if comp_status == "running":
-                continue
-            builder.ensure_header(ts)
-            cancelled = comp_status in ("aborted", "cancelled", "canceled")
-            failed = cancelled or comp_status == "failed"
-            builder.emit_compaction(
-                ts,
-                trigger="manual"
-                if str(msg.get("reason") or "auto").lower() == "manual"
-                else "limit",
-                summary=str(msg.get("summary") or "").strip(),
-                metrics=extract_opencode_metrics(
-                    as_mapping(msg.get("tokens")) or None, cost=msg.get("cost")
-                ),
-                error=normalize_error_info(msg.get("error")) if failed else None,
-                failed=failed,
-                stop_reason="cancelled" if cancelled else "errored",
-            )
-        elif mtype == "idle":
-            builder.record_idle_outcome(msg.get("outcome"), msg.get("error"))
-        elif mtype == "agent-switched" and (new_agent := str(msg.get("agent") or "").strip()):
-            builder.ensure_header(ts, agent_role=new_agent)
-        elif mtype == "model-switched":
-            mid, pid, var = extract_model_tuple(msg.get("model"))
-            if mid:
-                builder.ensure_header(ts, model_id=mid, provider_id=pid, variant=var)
-        elif mtype == "location-switched" and (
-            loc_dir := str(as_mapping(msg.get("location")).get("directory") or "").strip()
-        ):
-            builder.ensure_header(ts, cwd=loc_dir)
+        elif kind == "assistant":
+            model = model if model[0] else model_tuple(msg.get("model"))
+            role = role or as_str(msg.get("agent"))
+    b.set_context(model=model, role=role, cwd=cwd)
 
 
-def _translate_v1_messages(
-    builder: _OpenCodeEventBuilder, messages: Sequence[Mapping[str, Any]]
+def _user_tool(b: Builder, tool: Mapping[str, Any], ts: str, end_ts: str = "") -> None:
+    """Emit a tool the user ran directly, such as a ``!`` shell command."""
+    turn = Turn(b, ts)
+    turn.add(tool)
+    if not turn.actions:
+        return
+    action = turn.actions[0]
+    content: list[dict[str, Any]] = []
+    if action["name"] in SHELL_TOOLS and (command := _text(action["arguments"].get("command"))):
+        append_text(content, f"!{command}")
+    b.step(
+        "oc-exec",
+        ts,
+        "user",
+        content + turn.content,
+        actions=turn.actions,
+        end_time=later_time(ts, end_ts),
+    )
+    b.finish_tools(turn.results)
+
+
+def _v2_shell(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
+    command = _text(msg.get("command"))
+    if not command.strip():
+        return
+    time = as_mapping(msg.get("time"))
+    status = as_str(msg.get("status"))
+    meta: dict[str, Any] = {"exit": msg["exit"]} if "exit" in msg else {}
+    if status in ("timeout", "killed"):
+        meta[status] = True
+    state = {
+        "status": "running" if status == "running" else "completed",
+        "input": {"command": command},
+        "output": _text(as_mapping(msg.get("output")).get("output")),
+        "metadata": meta,
+    }
+    tool = {
+        "type": "tool",
+        "name": "shell",
+        "id": as_str(msg.get("shellID")),
+        "state": state,
+        "time": time,
+    }
+    _user_tool(b, tool, ts, b.observe(time.get("completed")))
+
+
+def _v2_assistant(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
+    model, role = model_tuple(msg.get("model")), as_str(msg.get("agent"))
+    b.set_context(model=model, role=role)
+    turn = Turn(b, ts)
+    content = _maps(msg.get("content"))
+    for part in content:
+        turn.add(part)
+    time = as_mapping(msg.get("time"))
+    created, completed = time.get("created"), time.get("completed")
+    end_ts = b.observe(completed)
+    error = normalize_error_info(msg.get("error"))
+    streamed = time.get("streamed") or _inference_end(content, completed)
+    metrics = _metrics(
+        b,
+        msg,
+        settled=bool(end_ts) or error is not None,
+        duration=duration_ms(created, streamed),
+        ttft=duration_ms(created, time.get("firstToken")),
+        retry_count=_v2_retries(as_mapping(msg.get("retry")).get("attempt")),
+    )
+    b.agent_step(
+        turn,
+        message_id=as_str(msg.get("id")),
+        end_ts=end_ts,
+        role=role,
+        model=model,
+        finish=msg.get("finish"),
+        error=error,
+        metrics=metrics,
+        snapshot=as_mapping(msg.get("snapshot")),
+    )
+    if b.status is None and (not end_ts or msg.get("finish") == "tool-calls"):
+        b.set_status("running")
+
+
+def _v2_compaction(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
+    status = msg.get("status")
+    if status == "running":
+        b.set_status("running")
+    if status not in ("completed", "failed"):
+        return
+    b.compaction(
+        ts,
+        manual=msg.get("reason") == "manual",
+        summary=_text(msg.get("summary")),
+        keep_id=as_str(as_mapping(msg.get("metadata")).get("keepID")),
+        model=model_tuple(msg.get("model")),
+        metrics=_metrics(b, msg),
+        error=normalize_error_info(msg.get("error")),
+        failed=status == "failed",
+        recent=_text(msg.get("recent")),
+        provider_window=as_mapping(msg.get("native")).get("messages") or msg.get("providerContext"),
+    )
+
+
+def _v2_notice(b: Builder, kind: str, msg: Mapping[str, Any], ts: str) -> None:
+    text = _text(msg.get("text"))
+    if not text:
+        return
+    meta = as_mapping(msg.get("metadata"))
+    source = as_str(meta.get("source"))
+    task = ""
+    if kind == "synthetic" and source:
+        task = (
+            as_str(meta.get("shellID")) or as_str(meta.get("jobID")) or as_str(meta.get("childID"))
+        )
+    ext = b.extension(
+        message_type=kind,
+        description=_text(msg.get("description")),
+        skill_id=as_str(msg.get("skill")),
+        skill_name=as_str(msg.get("name")),
+        metadata=dict(meta) if meta else None,
+    )
+    if not task:
+        b.step(f"oc-{kind}", ts, "system", [{"type": "text", "text": text}], extensions=ext)
+        return
+    _task_result(b, ts, source, task, text, as_str(meta.get("state")), meta, ext)
+
+
+def _task_result(
+    b: Builder,
+    ts: str,
+    source: str,
+    task: str,
+    text: str,
+    state: str,
+    meta: Mapping[str, Any],
+    ext: dict[str, Any],
 ) -> None:
-    for item in messages:
-        info, parts = as_mapping(item.get("info")), as_seq(item.get("parts"))
-        role = str(info.get("role") or "").lower()
-        time_obj = as_mapping(info.get("time"))
-        ts = builder.observe_ts(time_obj.get("created"))
-        path_obj = as_mapping(info.get("path"))
-        msg_cwd = str(path_obj.get("cwd") or "").strip()
+    action: dict[str, Any] = {
+        "action_id": b.action_id(),
+        "type": "system",
+        "name": f"{source}.result",
+        "task_id": task,
+        "output": [{"type": "text", "text": text}],
+    }
+    failure = metadata_failure(meta) if source == "shell" else ""
+    if failure or state in ("error", "cancelled"):
+        action["errored"] = True
+        action["error"] = {"message": failure or f"Background task {state}"}
+    else:
+        action["errored"] = False
+    if ts:
+        action["start_time"] = action["end_time"] = ts
+    marker = [{"type": "action", "action_id": action["action_id"]}]
+    b.step("oc-synthetic", ts, "system", marker, actions=[action], extensions=ext)
 
+
+def _settle(b: Builder, outcome: Any, error: dict[str, Any] | None = None) -> None:
+    if (status := outcome_status(outcome)) is None:
+        return
+    error = error or b.error
+    if status == "completed":
+        b.set_status(status)
+    else:
+        b.record_error(error or {"message": f"Session {outcome}"}, status)
+
+
+def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
+    _seed_v2(b, messages)
+    last_activity = ""
+    idle_seen = False
+    for msg in messages:
+        kind = as_str(msg.get("type"))
+        ts = b.observe(as_mapping(msg.get("time")).get("created"))
+        if kind == "model-switched":
+            b.set_context(model=model_tuple(msg.get("model")))
+        elif kind == "agent-switched":
+            b.set_context(role=as_str(msg.get("agent")))
+        elif kind == "location-switched":
+            b.set_context(cwd=location_dir(msg.get("location")))
+        elif kind == "idle":
+            idle_seen, last_activity = True, ""
+            _settle(b, msg.get("outcome"), normalize_error_info(msg.get("error")))
+        elif kind in _V2_STEP_TYPES:
+            b.begin_message(as_str(msg.get("id")), ts)
+            if kind in ("user", "assistant", "compaction"):
+                last_activity = later_time(last_activity, ts)
+            if kind == "user":
+                b.set_status("running")
+                content: list[dict[str, Any]] = []
+                append_text(content, _text(msg.get("text")))
+                content += _media(msg.get("files"))
+                b.step("oc-user", ts, "user", content or [{"type": "text", "text": ""}])
+                for skill in _maps(msg.get("skills")):
+                    if body := _text(skill.get("text")):
+                        b.system_text(
+                            "oc-skill",
+                            ts,
+                            body,
+                            message_type="skill",
+                            skill_id=as_str(skill.get("id")),
+                            skill_name=as_str(skill.get("name")),
+                        )
+            elif kind == "assistant":
+                _v2_assistant(b, msg, ts)
+            elif kind == "shell":
+                _v2_shell(b, msg, ts)
+            elif kind == "compaction":
+                _v2_compaction(b, msg, ts)
+            else:
+                _v2_notice(b, kind, msg, ts)
+
+    # Session.Info is authoritative for the final context and outcome.
+    info = b.info
+    b.set_context(
+        model=model_tuple(info.get("model")),
+        role=as_str(info.get("agent")),
+        cwd=location_dir(info.get("location")),
+    )
+    time = as_mapping(info.get("time"))
+    busy, idle = _when(time.get("busy")), _when(time.get("idle"))
+    if busy and (idle is None or busy > idle):
+        b.set_status("running")
+    elif info.get("outcome") and not idle_seen:
+        # V2.0 has no idle marker, so compare activity with ``time.idle``.
+        active = _when(last_activity)
+        if active and idle and active > idle:
+            b.set_status("running")
+        else:
+            _settle(b, info.get("outcome"))
+
+
+def _v1_model(info: Mapping[str, Any]) -> tuple[str, str, str]:
+    if info.get("role") == "assistant":
+        return model_tuple({k: info.get(k) for k in ("modelID", "providerID", "variant")})
+    return model_tuple(info.get("model"))
+
+
+def _v1_user(b: Builder, parts: Sequence[Mapping[str, Any]], ts: str) -> None:
+    """Emit the user's input, followed by any context OpenCode injected alongside it."""
+    user: list[dict[str, Any]] = []
+    injected: list[dict[str, Any]] = []
+    for part in parts:
+        kind = part.get("type")
+        target = injected if part.get("synthetic") is True else user
+        if kind == "text" and part.get("ignored") is not True:
+            append_text(target, _text(part.get("text")))
+        elif kind == "file" and (media := file_part(part)):
+            target.append(media)
+        elif kind == "subtask":
+            append_text(user, _text(part.get("description")))
+            append_text(user, _text(part.get("prompt")))
+    if user:
+        b.step("oc-user", ts, "user", user)
+    if not injected:
+        return
+    ext = b.extension(message_type="synthetic")
+    first = _text(injected[0].get("text"))
+    if not user and len(injected) == 1 and (task := _V1_TASK_RESULT.match(first)):
+        _task_result(b, ts, "task", task.group(1), first, task.group(2), {}, ext)
+    else:
+        b.step("oc-synthetic", ts, "system", injected, extensions=ext)
+
+
+def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
+    rows = [(as_mapping(m.get("info")), _maps(m.get("parts"))) for m in messages]
+    parents = {as_str(info.get("id")): parts for info, parts in rows if info.get("role") == "user"}
+    first = next((info for info, _ in rows if _v1_model(info)[0]), {})
+    first_cwd = next(
+        (cwd for info, _ in rows if (cwd := as_str(as_mapping(info.get("path")).get("cwd")))), ""
+    )
+    b.set_context(
+        model=_v1_model(first),
+        role=as_str(first.get("agent")) or as_str(first.get("mode")),
+        cwd=first_cwd,
+    )
+
+    for info, parts in rows:
+        time, mid = as_mapping(info.get("time")), as_str(info.get("id"))
+        ts = b.observe(time.get("created"))
+        role = info.get("role")
         if role == "user":
-            builder.ensure_header(ts, cwd=msg_cwd)
-            builder.clear_terminal_state()
-            content: list[dict[str, Any]] = []
-            deferred_compactions: list[str] = []
-            for p in parts:
-                if not isinstance(p, Mapping):
-                    continue
-                ptype = str(p.get("type") or "").lower()
-                if (
-                    ptype == "text"
-                    and p.get("ignored") is not True
-                    and isinstance(p.get("text"), str)
-                    and p["text"]
-                ):
-                    append_text_part(content, p["text"])
-                elif ptype == "file" and (conv := convert_opencode_file_part(p)):
-                    content.append(conv)
-                elif ptype == "compaction":
-                    deferred_compactions.append("limit" if p.get("auto") is not False else "manual")
-            if content:
-                builder.emit_instant_step("oc-user", ts, source="user", content=content)
-            for comp_trigger in deferred_compactions:
-                builder.emit_compaction(ts, trigger=comp_trigger)
+            b.set_context(model=_v1_model(info), role=as_str(info.get("agent")))
+            b.begin_message(mid, ts)
+            if _is_v1_shell(parts) or _compaction_part(parts) is not None:
+                continue
+            b.set_status("running")
+            _v1_user(b, parts, ts)
             continue
-
         if role != "assistant":
             continue
 
-        mid, pid, var = (
-            str(info.get("modelID") or "").strip(),
-            str(info.get("providerID") or "").strip(),
-            str(info.get("variant") or "").strip(),
-        )
-        agent_role = str(info.get("agent") or info.get("mode") or "").strip()
-        builder.ensure_header(
-            ts,
-            model_id=mid,
-            provider_id=pid,
-            variant=var,
-            agent_role=agent_role,
-            cwd=msg_cwd,
-        )
+        created, completed = time.get("created"), time.get("completed")
+        end_ts = b.observe(completed)
+        error = normalize_error_info(info.get("error"))
+        finish = next((p for p in reversed(parts) if p.get("type") == "step-finish"), {})
+        starts = sum(p.get("type") == "step-start" for p in parts)
+        turn = Turn(b, ts)
+        parent_parts = parents.get(as_str(info.get("parentID")), [])
 
-        # Group V1 parts into LLM turns delimited by `step-start` / `step-finish`.
-        # Keep non-LLM `compaction`/`patch` parts attached to the preceding turn and carry
-        # leading `retry` parts forward so they aren't dropped or emitted as empty steps.
-        turns: list[tuple[list[Mapping[str, Any]], Mapping[str, Any] | None]] = []
-        cur_parts: list[Mapping[str, Any]] = []
-        for p in parts:
-            if not isinstance(p, Mapping):
+        if info.get("summary") is True:
+            marker = _compaction_part(parent_parts) or {}
+            for part in parts:
+                turn.add(part)
+            if not end_ts and error is None:
+                b.set_status("running")
                 continue
-            ptype = str(p.get("type") or "").lower()
-            if ptype == "step-start":
-                if cur_parts:
-                    types = {str(cp.get("type") or "").lower() for cp in cur_parts}
-                    if types <= {"patch", "retry"}:
-                        if turns:
-                            turns[-1][0].extend(
-                                cp
-                                for cp in cur_parts
-                                if str(cp.get("type") or "").lower() == "patch"
-                            )
-                        cur_parts = [
-                            cp for cp in cur_parts if str(cp.get("type") or "").lower() == "retry"
-                        ]
-                    else:
-                        turns.append((cur_parts, None))
-                        cur_parts = []
-            elif ptype == "step-finish":
-                turns.append((cur_parts, p))
-                cur_parts = []
-            else:
-                cur_parts.append(p)
-        if cur_parts:
-            if turns and all(
-                str(p.get("type") or "").lower() in ("compaction", "patch") for p in cur_parts
-            ):
-                turns[-1][0].extend(cur_parts)
-            else:
-                turns.append((cur_parts, None))
-        elif not turns:
-            turns.append(([], None))
-
-        raw_msg_err = info.get("error")
-        msg_err = normalize_error_info(raw_msg_err)
-        has_sf_tokens = any(
-            sf is not None and bool(as_mapping(sf.get("tokens"))) for _, sf in turns
-        )
-        has_sf_cost = any(sf is not None and sf.get("cost") is not None for _, sf in turns)
-        msg_id = str(info.get("id") or "").strip()
-        prev_turn_end_ts = ""
-
-        for turn_idx, (turn_parts, step_finish) in enumerate(turns):
-            is_last = turn_idx == len(turns) - 1
-            last_end = builder.observe_ts(time_obj.get("completed")) if is_last else ""
-            earliest_start, turn_end_ts = _turn_time_bounds(
-                builder, turn_parts, step_finish, last_end
-            )
-            step_ts = (
-                (ts or earliest_start)
-                if turn_idx == 0
-                else (earliest_start or prev_turn_end_ts or ts)
-            )
-
-            acc = _TurnAccumulator()
-            for p in turn_parts:
-                acc.add_part(builder, p, step_ts, allow_ignored=True)
-
-            sf_tokens = as_mapping(step_finish.get("tokens")) or None if step_finish else None
-            sf_cost = step_finish.get("cost") if step_finish else None
-            tokens_src = sf_tokens or (
-                as_mapping(info.get("tokens")) or None if is_last and not has_sf_tokens else None
-            )
-            cost_src = (
-                sf_cost
-                if sf_cost is not None
-                else (info.get("cost") if is_last and not has_sf_cost else None)
-            )
-            dur_ms = (
-                duration_ms_from_epoch(time_obj.get("created"), time_obj.get("completed"))
-                if is_last and len(turns) == 1
-                else None
-            )
-            turn_finish = (
-                step_finish.get("reason")
-                if step_finish and step_finish.get("reason")
-                else (
-                    info.get("finish")
-                    if is_last
-                    else ("completed" if (acc.has_content() and not acc.actions) else None)
-                )
-            )
-            builder.emit_agent_step(
-                acc,
-                start_ts=step_ts,
-                end_ts=turn_end_ts,
-                role=agent_role,
-                model_tuple=(mid, pid, var),
-                finish=turn_finish,
-                err_info=msg_err if is_last else None,
-                raw_error=raw_msg_err if is_last else None,
-                metrics=extract_opencode_metrics(
-                    tokens_src,
-                    cost=cost_src,
-                    duration_ms=dur_ms,
-                    retry_count=acc.retry_count or None,
+            failed = error is not None or info.get("finish") == "error"
+            b.compaction(
+                ts,
+                manual=marker.get("auto") is False,
+                summary="\n".join(p["text"] for p in turn.content if p.get("type") == "text"),
+                keep_id=as_str(marker.get("tail_start_id")),
+                model=_v1_model(info),
+                metrics=_metrics(
+                    b, info, duration=duration_ms(created, completed), retry_count=turn.retries
                 ),
-                response_id=msg_id if len(turns) == 1 else "",
-                extensions={OPENCODE_EXT_NAMESPACE: {"patches": acc.patches}}
-                if acc.patches
-                else None,
+                error=error,
+                failed=failed,
             )
-            for comp_trigger, comp_ts in acc.deferred_compactions:
-                builder.emit_compaction(turn_end_ts or comp_ts or step_ts, trigger=comp_trigger)
-            prev_turn_end_ts = turn_end_ts or step_ts or prev_turn_end_ts
-
-
-def _translate_run_json_events(
-    builder: _OpenCodeEventBuilder, raw_events: Sequence[Mapping[str, Any]]
-) -> None:
-    """Translate ``opencode run --format json`` NDJSON events into ATIF-E records."""
-    current_msg_id: str | None = None
-    acc = _TurnAccumulator()
-    turn_start_ts = ""
-
-    def _flush_turn(
-        *,
-        finish_reason: Any = None,
-        tokens: Mapping[str, Any] | None = None,
-        cost: Any = None,
-        end_ts: str = "",
-        err_info: dict[str, Any] | None = None,
-        raw_error: Any = None,
-    ) -> None:
-        nonlocal acc, turn_start_ts
-        if (
-            not acc.has_content()
-            and err_info is None
-            and tokens is None
-            and cost is None
-            and not finish_reason
-        ):
-            return
-        start_ts = turn_start_ts or end_ts
-        builder.ensure_header(start_ts)
-        eff_start = start_ts or builder.max_ts
-        eff_end = clamp_end_time(eff_start, end_ts) if end_ts else ""
-        metrics = extract_opencode_metrics(
-            tokens,
-            cost=cost,
-            duration_ms=duration_ms_from_iso(eff_start, eff_end)
-            if (eff_start and eff_end)
-            else None,
-            retry_count=acc.retry_count or None,
-        )
-        builder.emit_agent_step(
-            acc,
-            start_ts=start_ts,
-            end_ts=eff_end,
-            finish=finish_reason,
-            err_info=err_info,
-            raw_error=raw_error,
-            metrics=metrics,
-            response_id=current_msg_id or "",
-        )
-        acc, turn_start_ts = _TurnAccumulator(), ""
-
-    def _close_superseded_turn(ts: str) -> None:
-        if acc.has_content():
-            _flush_turn(finish_reason="completed" if not acc.actions else None, end_ts=ts)
-        else:
-            acc.retry_count = 0
-
-    errored_turn = False
-    errored_msg_id: str | None = None
-    for ev in raw_events:
-        etype = str(ev.get("type") or "").lower()
-        ts = builder.observe_ts(ev.get("timestamp"))
-        part = as_mapping(ev.get("part"))
-        msg_id = str(part.get("messageID") or ev.get("messageID") or "").strip()
-
-        if etype == "step_start":
-            errored_turn, errored_msg_id = False, None
-            _close_superseded_turn(ts)
-            current_msg_id, turn_start_ts = msg_id or current_msg_id, ts
-            builder.ensure_header(ts)
+            if failed:
+                b.record_error(error or {"message": "Compaction failed"})
             continue
-        if msg_id and current_msg_id and msg_id != current_msg_id:
-            errored_turn, errored_msg_id = False, None
-            _close_superseded_turn(ts)
-            current_msg_id, turn_start_ts = msg_id, ts
-        turn_start_ts = turn_start_ts or ts
-        current_msg_id = current_msg_id or msg_id or None
 
-        if etype in ("text", "reasoning", "tool_use"):
-            errored_turn, errored_msg_id = False, None
-            acc.add_part(builder, part, ts, ptype_override=etype)
-        elif etype == "retry":
-            acc.add_retry(ev.get("attempt"))
-        elif etype == "step_finish":
-            if (
-                errored_turn
-                and not acc.has_content()
-                and (not msg_id or not errored_msg_id or msg_id == errored_msg_id)
-            ):
-                errored_turn, errored_msg_id, current_msg_id = False, None, None
-                continue
-            errored_turn, errored_msg_id = False, None
-            _flush_turn(
-                finish_reason=part.get("reason"),
-                tokens=as_mapping(part.get("tokens")) or None,
-                cost=part.get("cost"),
-                end_ts=ts,
+        b.set_context(cwd=as_str(as_mapping(info.get("path")).get("cwd")))
+        b.begin_message(mid, ts)
+        tool = next((p for p in parts if p.get("type") == "tool"), None)
+        if (
+            not starts
+            and tool is not None
+            and (
+                _is_v1_shell(parent_parts) or any(p.get("type") == "subtask" for p in parent_parts)
             )
-            current_msg_id = None
-        elif etype == "error":
-            raw_err = ev.get("error")
-            err_info = normalize_error_info(raw_err)
-            if acc.has_content():
-                errored_turn = True
-                errored_msg_id = msg_id or current_msg_id or None
-                _flush_turn(end_ts=ts, err_info=err_info, raw_error=raw_err)
-                current_msg_id = None
-            elif err_info is not None:
-                errored_turn = True
-                errored_msg_id = msg_id or current_msg_id or None
-                builder.ensure_header(ts)
-                err_status = builder.record_error_outcome(raw_err, err_info)
-                acc.retry_count = 0
-                current_msg_id, turn_start_ts = None, ""
-                err_content = (
-                    [{"type": "text", "text": str(err_info["message"])}]
-                    if err_info.get("message")
-                    else None
-                )
-                err_stop = err_status if err_status in ("cancelled", "context_limit") else "errored"
-                builder.emit_instant_step(
-                    "oc-error",
-                    ts,
-                    source="system",
-                    content=err_content,
-                    error=err_info,
-                    stop_reason=err_stop,
-                )
+        ):
+            _user_tool(b, tool, ts, end_ts)
+            if any(p.get("type") == "subtask" and p.get("command") for p in parent_parts):
+                b.set_status("running")
+            else:
+                b.set_status(None if end_ts else "running")
+            continue
 
-    if acc.has_content():
-        _flush_turn(end_ts=builder.max_ts or EPOCH_ISO)
+        model = _v1_model(info)
+        agent = as_str(info.get("agent")) or as_str(info.get("mode"))
+        b.set_context(model=model, role=agent)
+        for part in parts:
+            turn.add(part)
+        metrics = _metrics(
+            b,
+            info if end_ts or error or finish else {},
+            settled=bool(end_ts) or error is not None,
+            duration=duration_ms(created, _inference_end(parts, completed)),
+            retry_count=max(turn.retries, starts - 1),
+        )
+        reason = info.get("finish") or finish.get("reason")
+        b.agent_step(
+            turn,
+            message_id=mid,
+            end_ts=end_ts,
+            role=agent,
+            model=model,
+            finish=reason,
+            error=error,
+            metrics=metrics,
+        )
+        if b.status is None and (not end_ts or reason == "tool-calls"):
+            b.set_status("running")
+
+    b.set_context(
+        model=model_tuple(b.info.get("model")),
+        role=as_str(b.info.get("agent")),
+        cwd=as_str(b.info.get("directory")),
+    )
+
+
+def _is_v1_shell(parts: Sequence[Mapping[str, Any]]) -> bool:
+    return any(p.get("synthetic") is True and p.get("text") == _V1_USER_SHELL for p in parts)
+
+
+def _compaction_part(parts: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    return next((p for p in parts if p.get("type") == "compaction"), None)
+
+
+@dataclass
+class _RunMessage:
+    id: str
+    start: str
+    end: str = ""
+    parts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    finish: Mapping[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    retries: int = 0
+    starts: int = 0
+    synthetic: bool = False
+
+    def finish_failed(self) -> bool:
+        return self.finish is None or self.finish.get("reason") == "error"
+
+    def takes_error(self) -> bool:
+        return self.error is None and not self.synthetic and self.finish_failed()
+
+    def add(self, part: Mapping[str, Any]) -> None:
+        key = as_str(part.get("partID")) or as_str(part.get("id")) or f"#{len(self.parts)}"
+        kind = as_str(part.get("type"))
+        prefix = f"prt_{self.id.removeprefix('msg_')}_{kind}-"
+        ordinal = key.removeprefix(prefix)
+        if key.startswith(prefix) and ordinal.isdigit() and len(ordinal) < 9:
+            # V2 reconciliation appends the unprinted rest of an earlier text part.
+            same = [p for p in self.parts.values() if p.get("type") == kind]
+            if int(ordinal) < len(same):
+                prev = same[int(ordinal)]
+                prev["text"] = _text(prev.get("text")) + _text(part.get("text"))
+                return
+        self.parts[key] = dict(part)
+
+    def ordered(self) -> list[dict[str, Any]]:
+        parts = list(self.parts.values())
+        timed = [(t, i) for i, p in enumerate(parts) if (t := _part_start(p)) is not None]
+        return [parts[i] for _, i in sorted(timed)] if len(timed) == len(parts) else parts
+
+
+def _run_error(b: Builder, ts: str, err: dict[str, Any]) -> None:
+    b.header(ts)
+    b.record_error(err)
+    b.step(
+        "oc-error",
+        ts,
+        "system",
+        [{"type": "text", "text": as_str(err.get("message"))}],
+        error=err,
+        stop_reason=error_stop_reason(err),
+    )
+
+
+def _translate_run(b: Builder, events: Sequence[Mapping[str, Any]]) -> None:
+    """Group run events by message, since parts of one message can arrive late."""
+    messages: dict[str, _RunMessage] = {}
+    current: _RunMessage | None = None
+    retrying: _RunMessage | None = None
+    errors: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+
+    for ev in events:
+        kind, ts = ev.get("type"), b.observe(ev.get("timestamp"))
+        part = as_mapping(ev.get("part"))
+        mid = as_str(part.get("messageID")) or as_str(ev.get("messageID"))
+        if kind == "background_wait":
+            continue
+        if kind == "error":
+            err = normalize_error_info(ev.get("error")) or {"message": "OpenCode run failed"}
+            if current is not None and current.takes_error():
+                current.error, current.end = err, later_time(current.end, ts)
+            else:
+                errors.setdefault(current.id if current else "", []).append((ts, err))
+            continue
+        if (msg := messages.get(mid)) is None:
+            msg = messages[mid] = _RunMessage(mid, ts)
+            if retrying is not None and retrying.finish_failed():
+                # V2 may retry on a fresh assistant message.
+                msg.retries, retrying.retries = retrying.retries, 0
+                if not retrying.parts and retrying.finish is None and retrying.error is None:
+                    messages.pop(retrying.id)
+                    msg.start = retrying.start
+                retrying = None
+            current = msg
+        if kind == "retry":
+            msg.retries = max(msg.retries, _v2_retries(ev.get("attempt")))
+            retrying, current = msg, msg
+            continue
+        if retrying is msg:
+            retrying = None
+        msg.end = later_time(msg.end, ts)
+        if kind == "step_start":
+            msg.starts += 1
+        elif kind == "step_finish":
+            msg.finish = part
+        else:
+            msg.synthetic = msg.synthetic or part.get("synthetic") is True
+            msg.add(part)
+
+    for ts, err in errors.get("", []):
+        _run_error(b, ts, err)
+    for msg in messages.values():
+        _emit_run_message(b, msg)
+        for ts, err in errors.get(msg.id, []):
+            _run_error(b, ts, err)
+
+
+def _emit_run_message(b: Builder, msg: _RunMessage) -> None:
+    parts = msg.ordered()
+    if msg.synthetic:
+        b.header(msg.start)
+        for p in parts:
+            if text := _text(p.get("text")):
+                b.system_text("oc-synthetic", msg.start, text, message_type="synthetic")
+        return
+    start = msg.start
+    if (first := min((t for p in parts if (t := _part_start(p))), default=None)) is not None:
+        earliest = format_iso(first)
+        if later_time(earliest, start) == start:
+            start = earliest
+    b.header(start)
+    turn = Turn(b, start)
+    for p in parts:
+        turn.add(p)
+    finish = msg.finish or {}
+    settled = msg.finish is not None or msg.error is not None
+    reason = finish.get("reason")
+    metrics = _metrics(
+        b,
+        finish,
+        settled=settled,
+        duration=duration_ms(start, _inference_end(parts, msg.end)) if settled else None,
+        retry_count=max(msg.retries, msg.starts - 1),
+    )
+    b.agent_step(
+        turn, message_id=msg.id, end_ts=msg.end, finish=reason, error=msg.error, metrics=metrics
+    )
+    if b.status is None and (not settled or reason == "tool-calls"):
+        b.set_status("running")
+
+
+def _root_id(info: Mapping[str, Any]) -> str:
+    return as_str(info.get("parentID")) or as_str(info.get("id"))
 
 
 def translate_opencode_session_to_atif_events(
-    payload: OpenCodeSessionPayload, *, session_id: str = "", trajectory_id: str = ""
+    payload: OpenCodeSessionPayload,
+    *,
+    session_id: str = "",
+    trajectory_id: str = "",
 ) -> list[dict[str, Any]]:
     """Translate a normalized :class:`OpenCodeSessionPayload` into ATIF v2.0 event dicts."""
-    raw_sid = str(payload.info.get("id") or "").strip()
-    eff_sid = (
+    raw_id = as_str(payload.info.get("id"))
+    sid = (
         session_id.strip()
-        or raw_sid
+        or payload.root_id
+        or _root_id(payload.info)
         or fallback_id(
             "opencode",
-            {
-                "info": payload.info,
-                "messages": payload.messages[:4],
-                "events": payload.events[:4],
-            },
+            {"info": payload.info, "messages": payload.messages[:4], "events": payload.events[:4]},
         )
     )
-    builder = _OpenCodeEventBuilder(
-        session_id=eff_sid,
-        trajectory_id=trajectory_id.strip() or raw_sid or eff_sid,
+    b = Builder(
+        session_id=sid,
+        trajectory_id=trajectory_id.strip() or raw_id or sid,
         info=payload.info,
-        schema_version=payload.schema_version,
+        schema=payload.schema_version,
         vcs=payload.vcs,
+        parent_action_id=payload.parent_action_id,
     )
     if payload.schema_version == "run-json":
-        _translate_run_json_events(builder, payload.events)
+        _translate_run(b, payload.events)
     elif payload.schema_version == "v1":
-        _translate_v1_messages(builder, payload.messages)
+        _translate_v1(b, payload.messages)
     else:
-        _translate_v2_messages(builder, payload.messages)
-    return builder.finalize()
+        _translate_v2(b, payload.messages)
+    return b.finalize()
+
+
+def child_action_ids(events: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Map child session IDs to the parent action that launched them."""
+    found: dict[str, str] = {}
+    for rec in events:
+        for action in as_seq(as_mapping(rec["event"].get("step")).get("actions")):
+            sub = as_mapping(as_mapping(action.get("canonical")).get("subagent"))
+            if child := as_str(sub.get("trajectory_id")):
+                found.setdefault(child, action["action_id"])
+    return found
 
 
 def translate_opencode_to_atif_events(
@@ -596,27 +697,43 @@ def translate_opencode_to_atif_events(
     *,
     session_id: str = "",
     trajectory_id: str = "",
-    filename: str = "",
 ) -> list[dict[str, Any]]:
     """Parse and translate an OpenCode export JSON, export JSONL, or run JSONL into ATIF events."""
-    del filename
     payloads = parse_opencode_stream(raw)
-    multi = len(payloads) > 1
-    out: list[dict[str, Any]] = []
-    for payload in payloads:
-        out.extend(
-            translate_opencode_session_to_atif_events(
-                payload,
-                session_id="" if multi else session_id,
-                trajectory_id="" if multi else trajectory_id,
-            )
+    if len(payloads) == 1:
+        return translate_opencode_session_to_atif_events(
+            payloads[0], session_id=session_id, trajectory_id=trajectory_id
         )
+    parents = {as_str(p.info.get("id")): as_str(p.info.get("parentID")) for p in payloads}
+    translated: list[list[dict[str, Any]]] = []
+    actions: dict[tuple[str, str], str] = {}
+    for payload in payloads:
+        root = as_str(payload.info.get("id"))
+        seen = {root}
+        while (up := parents.get(root)) and up not in seen:
+            root = up
+            seen.add(root)
+        payload.root_id = root
+        evs = translate_opencode_session_to_atif_events(payload)
+        if evs:
+            tid = evs[0]["trajectory_id"]
+            actions.update({(tid, child): aid for child, aid in child_action_ids(evs).items()})
+        translated.append(evs)
+    out: list[dict[str, Any]] = []
+    for evs in translated:
+        if evs:
+            header = evs[0]["event"]["trajectory"]
+            key = (header.get("parent_trajectory_id", ""), evs[0]["trajectory_id"])
+            if aid := actions.get(key):
+                header["parent_action_id"] = aid
+        out.extend(evs)
     return out
 
 
 __all__ = [
     "AGENT_NAME",
     "OPENCODE_EXT_NAMESPACE",
+    "child_action_ids",
     "translate_opencode_session_to_atif_events",
     "translate_opencode_to_atif_events",
 ]

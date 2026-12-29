@@ -17,7 +17,7 @@ Each harness lives in **one colocated class** implementing whichever `@runtime_c
 - **`Importer`**: reads a **finite** native binary stream and writes ATIF v2.0 NDJSON (`import_stream(source: BinaryIO, destination: BinaryIO, *, options=None) -> ConvertResult`), avoiding temporary files for stdin, pipes, and bounded HTTP payloads. Declares optional PEP 440 `supported_versions` (e.g. `">=0.177.1,<0.180.0"`) and `emits_format` (`"atif-e@2.0"` by default, auto-consolidated by core when callers ask for `"atif@2.0"`). For unbounded live telemetry such as split, out-of-order OTLP `/v1/traces` + `/v1/logs` HTTP batches, use `atif.adapters.otel` (`OtlpBuffer` or staged helpers) rather than `convert_stream()`.
 - **`Exporter`**: exports an ATIF v2.0 stream into concrete native wire version(s) declared in `export_versions` (`export_stream(source: BinaryIO, destination: BinaryIO, *, target_version=None, options=None) -> ConvertResult`).
 - **`PathImporter` / `PathExporter`** *(optional)*: `Path -> Path` fast paths for Rust/PyO3 native file I/O or companion-file harnesses.
-- **`SessionStore` / `SimpleSessionStore`** *(optional)*: discovers local sessions for `open_store()`, `discover_sessions()`, `atif sessions`, `--latest` / `--session ID`, and `atif sync`. File-per-session harnesses can mix in `FilesystemSessionMixin` or implement a lightweight `discover(root=None) -> Iterator[SessionRef]` method; database-backed harnesses implement `open(location) -> ContextManager[StoreSession]`.
+- **`SessionStore` / `SimpleSessionStore`** *(optional)*: discovers local sessions for `open_store()`, `discover_sessions()`, `atif sessions`, `--latest` / `--session ID`, and `atif sync`. File-per-session harnesses can mix in `FilesystemSessionMixin` or implement a lightweight `discover(root=None) -> Iterator[SessionRef]` method; database-backed harnesses implement `open(location) -> ContextManager[StoreSession]`. A database-backed store can list its storage files in `SessionRef.backing_files` so conversion never overwrites them, and can define `resolved_locations()` when environment variables move its data directories.
 - **`Detectable`** *(optional)*: implements `detect(sample: bytes, *, filename=None) -> bool` for content sniffing when `from_format` is omitted.
 
 ## Built-in Adapters
@@ -32,6 +32,10 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `cursor-cli` | Cursor | `import`, `store` | `~/.cursor` |
 | `opencode` | OpenCode (v2.x & legacy v1.x) | `import`, `store` | `~/.local/share/opencode` (`opencode.db`; honors `$XDG_DATA_HOME/opencode` and `$OPENCODE_DB`) |
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
+
+<Note>
+  **OpenCode sessions:** `atif convert` reads `opencode session export` JSON (v1: `opencode export`) and `opencode run --format json` logs. Use `atif sync --from opencode --in <opencode.db> --out <dir>` for a database elsewhere, or point `$OPENCODE_DB` at it before `atif convert --from opencode --session <id>`. SQLite may create empty `-wal` and `-shm` files beside a database it reads; the database contents are not changed.
+</Note>
 
 <Note>
   **Live OTLP HTTP receivers & durable staging:** `OtelAdapter` targets finite exported OTLP files and payloads. For live HTTP ingestion of split, out-of-order `/v1/traces` and `/v1/logs` batches, import from `atif.adapters.otel`: `OtlpBuffer`, `OtlpLimits`, and `OtlpLimitError` (for example, to map oversized requests to HTTP `413`), or the staged `extract_otel_span_records`, `extract_otel_log_records`, and `reconstruct_otlp_requests_from_staged` helpers for durable cross-request correlation.

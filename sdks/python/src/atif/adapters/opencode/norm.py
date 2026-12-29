@@ -12,104 +12,66 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Metrics, stop-reason, error/approval, media-part, and metadata normalization for OpenCode."""
+
+"""Metrics, status, error, media, and metadata normalization for OpenCode."""
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from atif.adapters._common._helpers import first_present, safe_optional_int
-from atif.adapters._common.normalize import (
-    data_uri_mime,
-    normalize_token_metrics,
-    parse_non_negative_float,
-)
+from atif.adapters._common._helpers import format_iso, parse_iso_time, safe_optional_int
+from atif.adapters._common.normalize import normalize_token_metrics, parse_non_negative_float
 
-_SHUTDOWN_CANCEL_PHRASES = (
-    "cancelled because the location shut down",
-    "canceled because the location shut down",
-)
-_APPROVAL_TIMEOUT_PHRASES = ("timed out", "timeout", "time out")
-_PERMISSION_WORD_RE = re.compile(r"\bpermission\b")
-_ABORTED_MSG_RE = re.compile(
-    r"\b(?:(?:user|request|operation|session|message|turn|execution|task)\s+"
-    r"(?:was\s+)?(?:aborted|cancell?ed)(?!\s+with\s+exit\s+code)"
-    r"|(?:aborted|cancell?ed)\s+by\s+(?:the\s+)?user"
-    r"|user\s+cancell?ed"
-    r"|interrupted\s+by\s+(?:the\s+)?user)\b"
-)
-_POLICY_DENIAL_CODES = frozenset(
-    {
-        "permission.denied",
-        "permission.blocked",
-        "blockederror",
-        "permission.blockederror",
-        "deniederror",
-        "permission.deniederror",
-    }
-)
-_USER_DENIAL_CODES = frozenset(
-    {"correctederror", "permission.correctederror", "declinederror", "permission.declinederror"}
-)
-_APPROVAL_TIMEOUT_CODES = frozenset(
-    {"permission.timeout", "approval.timeout", "permission_timeout", "permission.timeouterror"}
-)
-_POLICY_DENIAL_PHRASES = (
-    "blocked by permission",
-    "permission rule",
-    "denied by policy",
-    "denied by rule",
-    "not allowed by permission",
-    "permission policy",
-)
-_USER_DENIAL_PHRASES = (
-    "user rejected",
-    "user declined",
-    "the user rejected",
-    "the user declined",
-    "the user doesn't want to proceed",
-    "rejected by user",
-    "declined by user",
-    "permission denied by user",
-    "permission rejected",
-)
-_STOP_REASON_MAP = {
+MEDIA_REF_RE = re.compile(r"^media:([0-9a-f]{64})$")
+
+_STOP_REASONS = {
     "stop": "completed",
-    "end_turn": "completed",
-    "completed": "completed",
-    "tool_calls": "tools",
-    "tool_use": "tools",
-    "tools": "tools",
+    "tool-calls": "tools",
     "length": "max_tokens",
-    "max_tokens": "max_tokens",
-    "output_limit": "max_tokens",
-    "context_limit": "context_limit",
-    "context_overflow": "context_limit",
-    "contextoverflowerror": "context_limit",
-    "context_length_exceeded": "context_limit",
-    "content_filter": "refused",
-    "refused": "refused",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
-    "aborted": "cancelled",
-    "interrupted": "cancelled",
-    "timeout": "timed_out",
-    "timed_out": "timed_out",
+    "content-filter": "refused",
     "error": "errored",
-    "errored": "errored",
 }
-_VCS_SYSTEMS = frozenset({"git", "jj", "hg", "perforce", "other"})
-_OUTCOME_MAP = {
-    "succeeded": "completed",
-    "failed": "failed",
-    "interrupted": "cancelled",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
+_ERROR_STOP_REASONS = {
+    "MessageAbortedError": "cancelled",
     "aborted": "cancelled",
+    "compaction.interrupted": "cancelled",
+    "ContextOverflowError": "context_limit",
+    "MessageOutputLengthError": "max_tokens",
+    "output-limit": "max_tokens",
+    "ContentFilterError": "refused",
+    "provider.content-filter": "refused",
+    "provider.timeout": "timed_out",
 }
+# V2 stores context overflow as ``provider.invalid-request``; these mirror
+# the common patterns in OpenCode's ``ai/src/provider-error.ts``.
+_OVERFLOW_RE = re.compile(
+    r"prompt is too long|too long for (?:the )?(?:requested|selected) model|"
+    r"context[_ ](?:window|length|limit|size)|maximum (?:prompt|context|allowed input) length|"
+    r"exceeds maximum input length|too many tokens|token limit exceeded|"
+    r"prompt too long|prompt exceeds max length",
+    re.IGNORECASE,
+)
+_OVERFLOW_CODES = frozenset({"provider.invalid-request", "APIError", "UnknownError", "unknown"})
+
+_POLICY_DENIAL_RE = re.compile(
+    r"^(?:Permission denied: [\w.:-]+$"
+    r"|The user has specified a rule which prevents you from using this specific tool call"
+    r"|Blocked by (?:configuration|.+'s) policy$"
+    r"|Permission \S+ needs approval, and nobody is present to give it$"
+    r"|This non-interactive run cannot ask the user for permission"
+    r"|This is a /btw side thread)"
+)
+_USER_DENIAL_PREFIXES = (
+    "The user rejected permission to use this specific tool call",
+    "The user declined this tool call",
+    "The user declined the request",
+)
+_REJECTION_CODES = frozenset({"", "permission.rejected", "tool.execution", "aborted"})
+
+_SIGNATURE_KEYS = ("signature", "redactedData", "thoughtSignature", "reasoningEncryptedContent")
+_OUTCOMES = {"succeeded": "completed", "failed": "failed", "interrupted": "cancelled"}
 
 
 def as_mapping(val: Any) -> Mapping[str, Any]:
@@ -118,356 +80,318 @@ def as_mapping(val: Any) -> Mapping[str, Any]:
 
 
 def as_seq(val: Any) -> Sequence[Any]:
-    """Return ``val`` if it is a non-string/bytes sequence, else an empty tuple."""
-    return val if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)) else ()
+    """Return ``val`` if it is a list or tuple, else an empty tuple."""
+    return val if isinstance(val, (list, tuple)) else ()
 
 
-def nn_opt_int(val: Any) -> int | None:
+def as_str(val: Any) -> str:
+    """Return a stripped string for str values, else ``""``."""
+    return val.strip() if isinstance(val, str) else ""
+
+
+def nn_int(val: Any) -> int | None:
     """Parse ``val`` as an optional non-negative integer."""
-    parsed = safe_optional_int(val)
+    parsed = safe_optional_int(val) if not isinstance(val, str) else None
     return max(0, parsed) if parsed is not None else None
 
 
-def unwrap_tool_metadata(metadata: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    """Unwrap ``run --format json`` double-nested ``state.metadata.metadata`` when present."""
-    if not isinstance(metadata, Mapping):
+def iso_time(value: Any) -> str:
+    """Normalize an OpenCode epoch-millisecond timestamp into RFC 3339 UTC."""
+    if value == 0:
+        return ""
+    parsed = parse_iso_time(value)
+    return format_iso(parsed) if parsed is not None else ""
+
+
+def later_time(first: str, second: str) -> str:
+    """Return the later of two RFC 3339 timestamps, ignoring empty values."""
+    if not first or not second:
+        return first or second
+    a, b = parse_iso_time(first), parse_iso_time(second)
+    return first if a is not None and b is not None and b < a else second
+
+
+def duration_ms(start: Any, end: Any) -> float | None:
+    """Return the milliseconds between two timestamps when both are known and ordered."""
+    if not start or not end:
         return None
-    inner = metadata.get("metadata")
-    return {**metadata, **inner} if isinstance(inner, Mapping) else metadata
+    a, b = parse_iso_time(start), parse_iso_time(end)
+    if a is None or b is None or b < a:
+        return None
+    return (b - a).total_seconds() * 1000.0
 
 
-def extract_exit_code(metadata: Mapping[str, Any] | None) -> int | None:
-    """Extract an integer process exit code from OpenCode tool metadata when present."""
-    eff = unwrap_tool_metadata(metadata)
-    return safe_optional_int(first_present(eff, "exit", "exitCode", "exit_code")) if eff else None
+def append_text(parts: list[dict[str, Any]], text: str) -> None:
+    """Append a text part, separating it from a preceding text part with a newline."""
+    if not text:
+        return
+    if parts and parts[-1].get("type") == "text":
+        prev = parts[-1]["text"]
+        sep = "" if prev[-1:].isspace() or text[0].isspace() else "\n"
+        parts[-1]["text"] = f"{prev}{sep}{text}"
+    else:
+        parts.append({"type": "text", "text": text})
+
+
+def reasoning_signature(part: Mapping[str, Any]) -> str:
+    """Find a reasoning signature in V2 ``native``/``state`` or ``metadata`` provider data."""
+    for key in ("native", "state", "metadata"):
+        data = as_mapping(part.get(key))
+        for candidate in (data, *data.values()):
+            for sig_key in _SIGNATURE_KEYS:
+                if sig := as_str(as_mapping(candidate).get(sig_key)):
+                    return sig
+    return ""
+
+
+def append_reasoning(parts: list[dict[str, Any]], part: Mapping[str, Any]) -> None:
+    """Append a reasoning part, keeping unsigned neighbours separated by a newline."""
+    text = part.get("text") if isinstance(part.get("text"), str) else ""
+    sig = reasoning_signature(part)
+    if not text and not sig:
+        return
+    prev = as_mapping(parts[-1].get("reasoning")) if parts else {}
+    if prev and not sig and "signature" not in prev:
+        parts[-1]["reasoning"] = {"text": f"{prev['text']}\n{text}"}
+        return
+    body = {k: v for k, v in (("text", text), ("signature", sig)) if v}
+    parts.append({"type": "reasoning", "reasoning": body})
+
+
+def exit_code(meta: Mapping[str, Any]) -> int | None:
+    """Return the integer process exit code recorded in tool metadata."""
+    raw = meta.get("exit")
+    return safe_optional_int(raw) if isinstance(raw, (int, float)) else None
+
+
+_V1_SHELL_TAG = re.compile(
+    r"<(?:shell|bash)_metadata>\n(?:(?:shell|bash) tool terminated command|"
+    r"User aborted the command)"
+)
+
+
+def metadata_failure(meta: Mapping[str, Any], output: str = "") -> str:
+    """Describe a failure OpenCode records on a ``completed`` shell or execute call."""
+    if meta.get("exit", 0) is None and (tag := _V1_SHELL_TAG.search(output)):
+        # V1 reports timeouts and aborts only in a trailer on the output.
+        return "Command timed out" if "terminated" in tag.group(0) else "Command aborted"
+    if meta.get("timeout") is True:
+        return "Command timed out"
+    if meta.get("killed"):
+        return "Command was killed"
+    if sig := as_str(meta.get("signal")):
+        return f"Command terminated by {sig}"
+    if (code := exit_code(meta)) is not None and code != 0:
+        return f"Command exited with code {code}"
+    if meta.get("error") is True:
+        return "Execution failed"
+    return ""
+
+
+def is_legacy_inclusive_output(version: str) -> bool | None:
+    """Whether this OpenCode version counted reasoning tokens inside ``output``."""
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version)
+    if not match:
+        return None
+    return tuple(int(x) for x in match.groups()) < (1, 3, 16)
 
 
 def extract_opencode_metrics(
     tokens: Mapping[str, Any] | None,
     *,
     cost: Any = None,
-    duration_ms: float | None = None,
-    time_to_first_token_ms: float | None = None,
+    duration: float | None = None,
+    ttft: float | None = None,
     retry_count: int | None = None,
+    legacy_inclusive_output: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Normalize OpenCode token usage and cost into ATIF v2.0 inclusive ``StepMetrics``."""
+    """Convert OpenCode token buckets into inclusive ATIF ``StepMetrics``.
+
+    Current OpenCode stores disjoint ``input``, ``output``, ``reasoning`` and cache buckets, so
+    cache is added to input and reasoning to output. OpenCode before 1.3.16 left reasoning
+    inside ``output``. ``legacy_inclusive_output`` selects that behavior; when unknown, a V1
+    ``total`` equal to input + output + cache identifies it. Any other ``total`` is treated as
+    the current disjoint layout.
+    """
     metrics: dict[str, Any] = {}
-    if isinstance(tokens, Mapping) and tokens:
-        cache = tokens.get("cache")
-        inp, out, reas = (
-            nn_opt_int(tokens.get("input")),
-            nn_opt_int(tokens.get("output")),
-            nn_opt_int(tokens.get("reasoning")),
-        )
-        cr = nn_opt_int(
-            cache.get("read")
-            if isinstance(cache, Mapping) and cache.get("read") is not None
-            else tokens.get("cache_read")
-        )
-        cw = nn_opt_int(
-            cache.get("write")
-            if isinstance(cache, Mapping) and cache.get("write") is not None
-            else tokens.get("cache_write")
-        )
-        raw_total = safe_optional_int(tokens.get("total"))
-        if any(v is not None for v in (inp, out, reas, cr, cw)):
-            cache_tot, reas_tot = (cr or 0) + (cw or 0), reas or 0
-            add_cache = add_reas = True
-            if raw_total is not None and inp is not None and out is not None:
-                if raw_total == inp + out and (cache_tot > 0 or reas_tot > 0):
-                    add_cache = add_reas = False
-                elif reas_tot > 0 and raw_total == inp + out + cache_tot:
-                    add_reas = False
-                elif cache_tot > 0 and raw_total == inp + out + reas_tot:
-                    add_cache = False
-            metrics.update(
-                normalize_token_metrics(
-                    inp,
-                    out,
-                    cache_read=cr if cr else None,
-                    cache_write=cw if cw else None,
-                    reasoning=reas if reas else None,
-                    additive_cache=add_cache,
-                    additive_reasoning=add_reas,
-                )
+    tok = as_mapping(tokens)
+    cache = as_mapping(tok.get("cache"))
+    inp, out, reas = (
+        nn_int(tok.get("input")),
+        nn_int(tok.get("output")),
+        nn_int(tok.get("reasoning")),
+    )
+    cr, cw = nn_int(cache.get("read")), nn_int(cache.get("write"))
+    if any(v is not None for v in (inp, out, reas, cr, cw)):
+        inclusive = legacy_inclusive_output
+        if inclusive is None:
+            total = nn_int(tok.get("total"))
+            inclusive = total is not None and total == (inp or 0) + (out or 0) + (cr or 0) + (
+                cw or 0
             )
+        metrics.update(
+            normalize_token_metrics(
+                inp,
+                out,
+                cache_read=cr or None,
+                cache_write=cw or None,
+                reasoning=reas or None,
+                additive_cache=True,
+                additive_reasoning=not inclusive,
+            )
+        )
     if (parsed_cost := parse_non_negative_float(cost)) is not None:
         metrics["cost_usd"], metrics["cost_source"] = parsed_cost, "reported"
-    for key, val in (
-        ("duration_ms", duration_ms),
-        ("time_to_first_token_ms", time_to_first_token_ms),
-    ):
-        if val is not None and math.isfinite(val) and val >= 0.0:
-            metrics[key] = round(val, 3)
-    if retry_count is not None and retry_count > 0:
+    if duration is not None:
+        metrics["duration_ms"] = round(duration, 3)
+    if ttft is not None:
+        metrics["time_to_first_token_ms"] = round(ttft, 3)
+    if retry_count:
         metrics["retry_count"] = retry_count
     return metrics or None
 
 
-def normalize_stop_reason(
-    finish: Any,
-    *,
-    has_tools: bool = False,
-    has_error: bool = False,
-    is_aborted: bool = False,
-    is_context_overflow: bool = False,
-) -> str | None:
-    """Map OpenCode V1/V2 ``finish`` / ``reason`` strings to ATIF v2.0 ``StopReason``."""
-    raw = str(finish or "").strip().lower().replace("-", "_")
-    if raw in ("", "error", "errored", "unknown"):
-        if is_aborted:
-            return "cancelled"
-        if is_context_overflow:
-            return "context_limit"
-    if raw in _STOP_REASON_MAP:
-        return _STOP_REASON_MAP[raw]
-    if is_aborted:
-        return "cancelled"
-    if is_context_overflow:
-        return "context_limit"
-    return "errored" if has_error else ("tools" if has_tools else None)
-
-
 def normalize_error_info(raw_error: Any) -> dict[str, Any] | None:
-    """Convert an OpenCode V2 ``SessionError``, V1 error, or string into ``ErrorInfo``."""
-    if raw_error is None or isinstance(raw_error, bool):
-        return None
+    """Convert a V2 ``SessionError``, a V1 named error, or a string into ``ErrorInfo``."""
     if isinstance(raw_error, Mapping):
-        err_type = str(
-            raw_error.get("type") or raw_error.get("name") or raw_error.get("code") or ""
-        ).strip()
-        msg = str(raw_error.get("message") or "").strip()
-        if not msg and isinstance(raw_error.get("data"), Mapping):
-            msg = str(raw_error["data"].get("message") or "").strip()
-        out = {k: v for k, v in (("code", err_type), ("message", msg or err_type)) if v}
+        code = as_str(raw_error.get("type")) or as_str(raw_error.get("name"))
+        msg = as_str(raw_error.get("message")) or as_str(
+            as_mapping(raw_error.get("data")).get("message")
+        )
+        out = {k: v for k, v in (("code", code), ("message", msg or code)) if v}
         return out or None
-    text = str(raw_error).strip()
-    return {"message": text} if text else None
+    return {"message": text} if (text := as_str(raw_error)) else None
 
 
-def classify_tool_error(
-    raw_error: Any, *, decision_time: str = ""
-) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
-    """Classify a failed OpenCode tool state into ``(errored, error_info, approval_info)``.
-
-    Upstream ``to-session-error.ts`` maps both ``Permission.BlockedError`` and
-    ``Permission.CorrectedError`` onto ``permission.rejected``; policy phrases select
-    ``authority="policy"`` and other messages fall back to ``authority="user"``.
-    ``Permission.CancelledError`` shutdown messages return ``approval=None``.
-    """
-    error_info = normalize_error_info(raw_error)
-    if error_info is None:
-        return True, {"message": "Tool execution failed"}, None
-    code = str(error_info.get("code") or "").strip().lower()
-    msg = str(error_info.get("message") or "")
-    msg_low = msg.lower()
-    if any(p in msg_low for p in _SHUTDOWN_CANCEL_PHRASES):
-        return True, error_info, None
-
-    is_policy = any(p in msg_low for p in _POLICY_DENIAL_PHRASES) or (
-        code == "permission.rejected" and msg_low.startswith("permission denied:")
-    )
-    allow_phrases = (
-        not code
-        or code in ("error", "permission.rejected", "aborted")
-        or code.startswith(("permission.", "approval."))
-    )
-    decision = authority = None
-    if code in _APPROVAL_TIMEOUT_CODES or (
-        allow_phrases
-        and _PERMISSION_WORD_RE.search(msg_low)
-        and "file permission" not in msg_low
-        and any(p in msg_low for p in _APPROVAL_TIMEOUT_PHRASES)
-    ):
-        decision, authority = "timeout", "user"
-    elif code in _POLICY_DENIAL_CODES or (allow_phrases and is_policy):
-        decision, authority = "rejected", "policy"
-    elif (
-        code in _USER_DENIAL_CODES
-        or code == "permission.rejected"
-        or (allow_phrases and any(p in msg_low for p in _USER_DENIAL_PHRASES))
-        or (code == "aborted" and _PERMISSION_WORD_RE.search(msg_low))
-    ):
-        decision, authority = "rejected", "user"
-
-    approval: dict[str, Any] | None = None
-    if decision and authority:
-        approval = {"decision": decision, "authority": authority}
-        if msg:
-            approval["reason"] = msg
-        if decision_time:
-            approval["decision_time"] = decision_time
-    return True, error_info, approval
+def error_stop_reason(info: Mapping[str, Any] | None) -> str:
+    """Map an ``ErrorInfo`` produced by :func:`normalize_error_info` to a ``StopReason``."""
+    code = str(as_mapping(info).get("code") or "")
+    if code in _ERROR_STOP_REASONS:
+        return _ERROR_STOP_REASONS[code]
+    msg = str(as_mapping(info).get("message") or "")
+    if code in _OVERFLOW_CODES and _OVERFLOW_RE.search(msg):
+        return "context_limit"
+    return "errored"
 
 
-def is_aborted_error(raw_error: Any) -> bool:
-    """Return ``True`` if ``raw_error`` represents an abort/cancellation rather than a crash."""
-    info = normalize_error_info(raw_error)
-    if info is None:
-        return False
-    code, msg = str(info.get("code") or "").lower(), str(info.get("message") or "").strip().lower()
-    return (
-        code in ("aborted", "messageabortederror", "cancelled", "canceled")
-        or msg in ("aborted", "abort")
-        or msg.startswith(("aborted:", "aborted "))
-        or bool(_ABORTED_MSG_RE.search(msg))
-    )
+def normalize_stop_reason(
+    finish: Any, error: Mapping[str, Any] | None = None, *, has_tools: bool = False
+) -> str | None:
+    """Map an OpenCode finish reason and optional error to an ATIF ``StopReason``."""
+    mapped = _STOP_REASONS.get(as_str(finish))
+    if error is not None:
+        return mapped if mapped == "refused" else error_stop_reason(error)
+    return mapped or ("tools" if has_tools else None)
 
 
-def is_context_overflow_error(raw_error: Any) -> bool:
-    """Return ``True`` if ``raw_error`` represents a context-window overflow."""
-    info = normalize_error_info(raw_error)
-    if info is None:
-        return False
-    code = str(info.get("code") or "").lower().replace("-", "_")
-    msg = str(info.get("message") or "").lower()
-    return (
-        code in ("context_overflow", "contextoverflowerror", "context_length_exceeded")
-        or "context_overflow" in code
-        or any(
-            p in msg
-            for p in ("context overflow", "context length exceeded", "maximum context length")
-        )
-    )
+def outcome_status(outcome: Any) -> str | None:
+    """Map a V2 session outcome to an ATIF trajectory status."""
+    return _OUTCOMES.get(as_str(outcome))
 
 
-def _media_part_type(mime: str) -> str:
-    low = mime.lower()
-    return next(
-        (
-            t
-            for p, t in (("image/", "image"), ("audio/", "audio"), ("video/", "video"))
-            if low.startswith(p)
-        ),
-        "document",
-    )
+def status_for_error(info: Mapping[str, Any] | None) -> str:
+    """Map an ``ErrorInfo`` to a terminal ATIF trajectory status."""
+    reason = error_stop_reason(info)
+    return reason if reason in ("cancelled", "context_limit") else "failed"
 
 
-def convert_opencode_file_part(item: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Convert an OpenCode V2 ``User.files[]``, tool file content, or V1 ``FilePart`` to ATIF."""
-    explicit_mime = str(item.get("mime") or item.get("media_type") or "").strip()
-    source_obj = item.get("source")
-    uri = next(
-        (
-            cand.strip()
-            for cand in (
-                item.get("url"),
-                item.get("uri"),
-                source_obj.get("uri") if isinstance(source_obj, Mapping) else None,
-            )
-            if isinstance(cand, str) and cand.strip()
-        ),
-        "",
-    )
-    if not uri and isinstance(item.get("data"), str) and item["data"].strip():
-        raw_data = item["data"].strip()
-        uri = (
-            raw_data
-            if raw_data.lower().startswith("data:")
-            else f"data:{explicit_mime or 'application/octet-stream'};base64,{raw_data}"
-        )
-    if not uri:
+def tool_approval(info: Mapping[str, Any], decision_time: str = "") -> dict[str, Any] | None:
+    """Build ``ApprovalInfo`` when a tool error is an OpenCode permission rejection."""
+    code, msg = str(info.get("code") or ""), str(info.get("message") or "")
+    if code not in _REJECTION_CODES:
         return None
-    mime = explicit_mime or (
-        data_uri_mime(uri) if uri.lower().startswith("data:") else "application/octet-stream"
-    )
-    src: dict[str, Any] = {"uri": uri, "media_type": mime}
-    if isinstance(fname := (item.get("filename") or item.get("name")), str) and fname.strip():
-        src["filename"] = fname.strip()
-    return {"type": _media_part_type(mime), "source": src}
+    # A tool failure may prefix the original message with a note.
+    tail = msg.rsplit("\n\n", 1)[-1] if code == "permission.rejected" else msg
+    if _POLICY_DENIAL_RE.match(tail):
+        authority = "policy"
+    elif code == "permission.rejected" or tail.startswith(_USER_DENIAL_PREFIXES):
+        authority = "user"
+    else:
+        return None
+    approval: dict[str, Any] = {"decision": "rejected", "authority": authority, "reason": msg}
+    if decision_time:
+        approval["decision_time"] = decision_time
+    return approval
 
 
-def extract_tool_output_parts(state: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str]:
-    """Extract ATIF ``Action.output`` content parts and concatenated plain text from tool state."""
+def _media_type_part(mime: str) -> str:
+    head = mime.lower().split("/", 1)[0]
+    return head if head in ("image", "audio", "video") else "document"
+
+
+def file_part(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Convert a V1 ``FilePart``, V2 prompt attachment, or V2 tool file into ATIF."""
+    mime = as_str(item.get("mime")) or "application/octet-stream"
+    src: dict[str, Any] = {"media_type": mime}
+    data = as_str(item.get("data"))
+    uri = as_str(item.get("url")) or as_str(item.get("uri"))
+    if data:
+        src["uri"] = f"data:{mime};base64,{data}"
+    elif ref := MEDIA_REF_RE.match(uri):
+        src["digest"] = f"urn:sha256:{ref.group(1)}"
+    elif uri:
+        src["uri"] = uri
+    else:
+        return None
+    if name := as_str(item.get("filename")) or as_str(item.get("name")):
+        src["filename"] = name
+    return {"type": _media_type_part(mime), "source": src}
+
+
+def tool_output(state: Mapping[str, Any], *, enveloped: bool = False) -> list[dict[str, Any]]:
+    """Extract ``Action.output`` content parts from a V1, V2, or run-json tool state.
+
+    V2 ``run --format json`` wraps the structured result in ``state.metadata.content``.
+    """
+    outer = as_mapping(state.get("metadata"))
+    content = as_seq(outer.get("content") if enveloped else state.get("content"))
     parts: list[dict[str, Any]] = []
-    texts: list[str] = []
-    raw_content = as_seq(state.get("content"))
-    if not raw_content:
-        meta = unwrap_tool_metadata(
-            state.get("metadata") if isinstance(state.get("metadata"), Mapping) else None
-        )
-        raw_content = as_seq(meta.get("content")) if isinstance(meta, Mapping) else ()
-    for item in raw_content:
-        if not isinstance(item, Mapping):
-            continue
-        itype = str(item.get("type") or "").lower()
-        if itype == "text" and isinstance(item.get("text"), str) and item["text"]:
-            parts.append({"type": "text", "text": item["text"]})
-            texts.append(item["text"])
-        elif itype == "file" and (conv := convert_opencode_file_part(item)) is not None:
+    for item in content:
+        entry = as_mapping(item)
+        if entry.get("type") == "text" and isinstance(entry.get("text"), str):
+            append_text(parts, entry["text"])
+        elif entry.get("type") == "file" and (conv := file_part(entry)):
             parts.append(conv)
-    if not parts and isinstance(state.get("output"), str) and state["output"]:
-        parts.append({"type": "text", "text": state["output"]})
-        texts.append(state["output"])
+    if not content:
+        out = state.get("output")
+        if not out and not enveloped and state.get("status") == "error":
+            out = outer.get("output")
+        if isinstance(out, str):
+            append_text(parts, out)
     for att in as_seq(state.get("attachments")):
-        if isinstance(att, Mapping) and (conv := convert_opencode_file_part(att)) is not None:
+        if conv := file_part(as_mapping(att)):
             parts.append(conv)
-    return parts, "\n".join(texts)
+    return parts
 
 
-def build_model_meta(
-    model_id: str, provider_id: str = "", variant: str = "", *, clear_parameters: bool = False
-) -> dict[str, Any]:
-    meta: dict[str, Any] = {"name": model_id}
-    if provider_id:
-        meta["provider"] = provider_id
+def model_tuple(raw: Any) -> tuple[str, str, str]:
+    """Return ``(model_id, provider_id, variant)`` from a V1 or V2 model reference."""
+    model = as_mapping(raw)
+    variant = as_str(model.get("variant"))
+    return (
+        as_str(model.get("id")) or as_str(model.get("modelID")),
+        as_str(model.get("providerID")),
+        "" if variant == "default" else variant,
+    )
+
+
+def model_meta(model: tuple[str, str, str]) -> dict[str, Any]:
+    """Build ``ModelMetadata`` for a model tuple."""
+    mid, pid, variant = model
+    meta: dict[str, Any] = {"name": mid}
+    if pid:
+        meta["provider"] = pid
     if variant:
         meta["parameters"] = {"variant": variant}
-    elif clear_parameters:
-        meta["parameters"] = {}
     return meta
 
 
-def extract_model_tuple(raw: Any) -> tuple[str, str, str]:
-    if not isinstance(raw, Mapping):
-        return "", "", ""
-    return (
-        str(first_present(raw, "id", "modelID", "model_id", "name") or "").strip(),
-        str(first_present(raw, "providerID", "provider_id", "provider") or "").strip(),
-        str(raw.get("variant") or "").strip(),
-    )
-
-
-def build_environment(cwd: str, *, vcs: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+def build_environment(cwd: str, vcs: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """Build an ``EnvironmentDefinition`` from a working directory and VCS info."""
     env: dict[str, Any] = {"cwd": cwd} if cwd else {}
-    vcs_info: dict[str, Any] = {}
-    if isinstance(vcs, Mapping):
-        if sys_name := str(vcs.get("system") or "").strip().lower():
-            vcs_info["system"] = sys_name if sys_name in _VCS_SYSTEMS else "other"
-        if root_dir := str(vcs.get("root_dir") or "").strip():
-            vcs_info["root_dir"] = root_dir
-    if vcs_info:
+    if vcs and (system := as_str(vcs.get("system")).lower()):
+        vcs_info = {"system": system}
+        if root := as_str(vcs.get("root_dir")):
+            vcs_info["root_dir"] = root
         env["vcs"] = vcs_info
     return env or None
-
-
-def map_outcome_status(outcome: Any) -> str | None:
-    return _OUTCOME_MAP.get(str(outcome or "").strip().lower())
-
-
-def terminal_status_for_error(raw_error: Any) -> str:
-    if is_aborted_error(raw_error):
-        return "cancelled"
-    return "context_limit" if is_context_overflow_error(raw_error) else "failed"
-
-
-__all__ = [
-    "as_mapping",
-    "as_seq",
-    "build_environment",
-    "build_model_meta",
-    "classify_tool_error",
-    "convert_opencode_file_part",
-    "extract_exit_code",
-    "extract_model_tuple",
-    "extract_opencode_metrics",
-    "extract_tool_output_parts",
-    "is_aborted_error",
-    "is_context_overflow_error",
-    "map_outcome_status",
-    "nn_opt_int",
-    "normalize_error_info",
-    "normalize_stop_reason",
-    "terminal_status_for_error",
-    "unwrap_tool_metadata",
-]

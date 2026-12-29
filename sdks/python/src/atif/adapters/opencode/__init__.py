@@ -34,13 +34,14 @@ from atif.adapters.protocol import (
 )
 from atif.adapters.streams import write_event_stream
 
-from .parser import iter_opencode_stream_payloads, looks_like_opencode
-from .store import OpenCodeStoreSession, resolve_opencode_db_paths
-from .translator import (
-    AGENT_NAME,
-    translate_opencode_session_to_atif_events,
-    translate_opencode_to_atif_events,
+from .parser import looks_like_opencode
+from .store import (
+    OpenCodeStoreSession,
+    find_export_files,
+    resolve_opencode_db_paths,
+    resolved_locations,
 )
+from .translator import AGENT_NAME, translate_opencode_to_atif_events
 
 
 class OpenCodeAdapter:
@@ -61,8 +62,8 @@ class OpenCodeAdapter:
         label="OpenCode",
         version=__version__,
         description=(
-            "OpenCode read-only SQLite session store (opencode.db), session exports (v1/v2), "
-            "and JSONL event streams."
+            "OpenCode v1/v2 read-only opencode.db store, session exports, "
+            "and run --format json logs."
         ),
         source="builtin",
         emits_format=ATIF_V2_EVENTS_FORMAT,
@@ -71,29 +72,16 @@ class OpenCodeAdapter:
 
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         """Return ``True`` if ``sample`` looks like an OpenCode export or JSON event stream."""
-        return looks_like_opencode(sample, filename=filename)
+        return looks_like_opencode(sample)
 
     def iter_events(
         self, stream: BinaryIO, *, options: ConvertOptions | None = None
     ) -> Iterator[dict[str, Any]]:
         """Yield ATIF v2.0 ``EventRecord`` dicts parsed from an OpenCode export or JSONL stream."""
         opts = options or ConvertOptions()
-        sid_opt, tid_opt = opts.session_id or "", opts.trajectory_id or ""
-        multi, payloads_or_raw = iter_opencode_stream_payloads(stream)
-        if isinstance(payloads_or_raw, (bytes, bytearray)):
-            yield from translate_opencode_to_atif_events(
-                payloads_or_raw,
-                session_id=sid_opt,
-                trajectory_id=tid_opt,
-                filename=opts.filename or "",
-            )
-            return
-        for payload in payloads_or_raw:
-            yield from translate_opencode_session_to_atif_events(
-                payload,
-                session_id="" if multi else sid_opt,
-                trajectory_id="" if multi else tid_opt,
-            )
+        yield from translate_opencode_to_atif_events(
+            stream.read(), session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
+        )
 
     def import_stream(
         self,
@@ -111,17 +99,23 @@ class OpenCodeAdapter:
             meta_extensions=meta_ext,
         )
 
+    def resolved_locations(self) -> list[str]:
+        """Return the data directories OpenCode uses under the current environment."""
+        return resolved_locations(self.default_locations)
+
     def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
-        """Open a read-only SQLite :class:`StoreSession` for ``opencode.db`` discovery."""
-        explicit_file = location is not None and Path(location).expanduser().is_file()
-        session = OpenCodeStoreSession(
-            resolve_opencode_db_paths(location, self.default_locations),
-            agent=self.info.format,
-            explicit_single_db=explicit_file,
-        )
+        """Open a read-only :class:`StoreSession` over OpenCode databases or export files."""
 
         @contextmanager
         def _ctx() -> Generator[StoreSession, None, None]:
+            dbs = resolve_opencode_db_paths(location, self.default_locations)
+            session = OpenCodeStoreSession(
+                dbs,
+                agent=self.info.format,
+                explicit=location is not None and dbs == [Path(location).expanduser()],
+                files=find_export_files(location, self.info.format),
+                adapter=self,
+            )
             try:
                 yield session
             finally:

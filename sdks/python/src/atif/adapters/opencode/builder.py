@@ -12,91 +12,123 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared ATIF-E event builder and timestamp/duration helpers for OpenCode translation."""
+
+"""ATIF-E event builder for OpenCode sessions."""
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-from atif.adapters._common._helpers import EPOCH_ISO, first_present, parse_iso_time
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import parse_tool_args
 
-from .actions import (
-    EXIT_CODE_CANONICAL_TYPES,
-    map_tool_action_type,
-    normalize_opencode_action,
-)
+from .actions import SHELL_TOOLS, normalize_opencode_action
 from .norm import (
+    append_reasoning,
+    append_text,
     as_mapping,
+    as_seq,
+    as_str,
     build_environment,
-    build_model_meta,
-    classify_tool_error,
-    extract_exit_code,
-    extract_model_tuple,
-    extract_tool_output_parts,
-    is_aborted_error,
-    is_context_overflow_error,
-    map_outcome_status,
+    error_stop_reason,
+    is_legacy_inclusive_output,
+    iso_time,
+    later_time,
+    metadata_failure,
+    model_meta,
+    model_tuple,
+    nn_int,
     normalize_error_info,
     normalize_stop_reason,
-    terminal_status_for_error,
-    unwrap_tool_metadata,
+    status_for_error,
+    tool_approval,
+    tool_output,
 )
-from .parser import normalize_opencode_timestamp
-from .turn_state import _TurnAccumulator
 
 AGENT_NAME = "opencode"
 OPENCODE_EXT_NAMESPACE = "ai.opencode"
 
-
-def _scrub_nonfinite(val: Any) -> Any:
-    if isinstance(val, float):
-        return val if math.isfinite(val) else None
-    if isinstance(val, dict):
-        return {k: _scrub_nonfinite(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_scrub_nonfinite(v) for v in val]
-    return val
+type Model = tuple[str, str, str]
+NO_MODEL: Model = ("", "", "")
+_BACKGROUND_TOOLS = frozenset(
+    {"execute", "generate_image", "generate_video", "experimental_image_generate"}
+)
 
 
-def clamp_end_time(start_time: str, end_time: str) -> str:
-    if not start_time or not end_time:
-        return end_time or start_time
-    s_dt, e_dt = parse_iso_time(start_time), parse_iso_time(end_time)
-    return start_time if (s_dt is not None and e_dt is not None and e_dt < s_dt) else end_time
+def _detached_task(tool: str, meta: Mapping[str, Any], canon: Mapping[str, Any] | None) -> str:
+    if tool in SHELL_TOOLS and meta.get("status") == "running":
+        return as_str(meta.get("shellID"))
+    if tool in _BACKGROUND_TOOLS:
+        return as_str(meta.get("jobID"))
+    if tool in ("subagent", "task") and (meta.get("status") == "running" or meta.get("background")):
+        return as_str(as_mapping(as_mapping(canon).get("subagent")).get("trajectory_id"))
+    return ""
 
 
-def duration_ms_from_epoch(start_raw: Any, end_raw: Any) -> float | None:
-    if (
-        isinstance(start_raw, (int, float))
-        and not isinstance(start_raw, bool)
-        and isinstance(end_raw, (int, float))
-        and not isinstance(end_raw, bool)
-    ):
-        try:
-            s_val, e_val = float(start_raw), float(end_raw)
-        except OverflowError:
-            return None
-        if not (math.isfinite(s_val) and math.isfinite(e_val) and s_val > 0.0 and e_val > 0.0):
-            return None
-        diff = e_val - s_val
-        if diff >= 0.0:
-            return diff * 1000.0 if s_val < 100_000_000_000 else diff
-    return None
+class Turn:
+    """Content, actions, and retries collected for one OpenCode assistant message."""
+
+    def __init__(self, builder: Builder, ts: str) -> None:
+        self.builder, self.ts = builder, ts
+        self.content: list[dict[str, Any]] = []
+        self.actions: list[dict[str, Any]] = []
+        self.results: list[dict[str, Any]] = []
+        self.retries = 0
+        self.patches: list[dict[str, Any]] = []
+
+    def add(self, part: Mapping[str, Any]) -> None:
+        kind = part.get("type")
+        if kind == "text":
+            if part.get("ignored") is not True and isinstance(part.get("text"), str):
+                append_text(self.content, part["text"])
+        elif kind == "reasoning":
+            append_reasoning(self.content, part)
+        elif kind == "tool":
+            self._add_tool(part)
+        elif kind == "patch":
+            files = [f for f in as_seq(part.get("files")) if isinstance(f, str)]
+            self.patches.append({"hash": as_str(part.get("hash")), "files": files})
+        elif kind == "retry":
+            self.retries = max(self.retries, nn_int(part.get("attempt")) or 0)
+
+    def _add_tool(self, part: Mapping[str, Any]) -> None:
+        name = as_str(part.get("name")) or as_str(part.get("tool"))
+        if not name:
+            return
+        state = as_mapping(part.get("state"))
+        enveloped = "partID" in part
+        envelope = as_mapping(state.get("metadata")) if enveloped else {}
+        meta = (
+            as_mapping(envelope.get("metadata")) if enveloped else as_mapping(state.get("metadata"))
+        )
+        provider = (
+            part.get("executed") is True
+            or as_mapping(part.get("metadata")).get("providerExecuted") is True
+            or as_mapping(envelope.get("providerResult")).get("executed") is True
+        )
+        top, inner = as_mapping(part.get("time")), as_mapping(state.get("time"))
+        decl, result = self.builder.tool_action(
+            call_id=as_str(part.get("callID")) or as_str(part.get("id")),
+            name=name,
+            args=parse_tool_args(state.get("input")),
+            status=as_str(state.get("status")),
+            start=top.get("ran") or top.get("created") or inner.get("start"),
+            end=top.get("completed") or inner.get("end"),
+            fallback=self.ts,
+            meta=meta,
+            output=tool_output(state, enveloped=enveloped),
+            error=state.get("error"),
+        )
+        if provider:
+            decl["executor"] = "provider"
+        self.content.append({"type": "action", "action_id": decl["action_id"]})
+        self.actions.append(decl)
+        if result is not None:
+            self.results.append(result)
 
 
-def duration_ms_from_iso(start_ts: str, end_ts: str) -> float | None:
-    s_dt, e_dt = parse_iso_time(start_ts), parse_iso_time(end_ts)
-    if s_dt is None or e_dt is None:
-        return None
-    diff = (e_dt - s_dt).total_seconds() * 1000.0
-    return diff if diff >= 0.0 else None
-
-
-class _OpenCodeEventBuilder:
+class Builder:
     """Deterministic ATIF-E event builder for a single OpenCode session."""
 
     def __init__(
@@ -105,479 +137,329 @@ class _OpenCodeEventBuilder:
         session_id: str,
         trajectory_id: str,
         info: Mapping[str, Any],
-        schema_version: str,
+        schema: str,
         vcs: Mapping[str, Any] | None = None,
+        parent_action_id: str = "",
     ) -> None:
-        self.session_id, self.trajectory_id = session_id, trajectory_id
-        self.info, self.schema_version, self.vcs = info, schema_version, vcs
-        self.cwd = str(
-            as_mapping(info.get("location")).get("directory") or info.get("directory") or ""
-        ).strip()
-        self.version = str(info.get("version") or "").strip()
-        self.agent_role = str(info.get("agent") or "").strip()
-        self.model_id, self.provider_id, self.variant = extract_model_tuple(info.get("model"))
-        self._emitted_model_has_params = bool(self.variant)
-        self.header_emitted = False
-        self.first_ts = self.max_ts = ""
-        self.empty_ts_events: list[dict[str, Any]] = []
-        self.seen_action_ids: set[str] = set()
-        self._seen_response_ids: set[str] = set()
+        self.session_id, self.trajectory_id, self.info, self.schema = (
+            session_id,
+            trajectory_id,
+            info,
+            schema,
+        )
+        self.vcs, self.parent_action_id = vcs, parent_action_id
+        self.version = as_str(info.get("version"))
+        self.legacy_output = is_legacy_inclusive_output(self.version) if schema == "v1" else None
+        self.cwd = location_dir(info.get("location")) or as_str(info.get("directory"))
+        self.role = as_str(info.get("agent"))
+        self.model: Model = model_tuple(info.get("model"))
+        self.header_role, self.header_model, self.header_cwd = "", NO_MODEL, ""
         self.events: list[dict[str, Any]] = []
-        self._seq = 0
-        self._window_first_step_event_id: str | None = None
-        self._window_last_step_event_id: str | None = None
-        self._info_outcome: str | None = map_outcome_status(info.get("outcome"))
-        self.last_idle_outcome: str | None = None
-        self.terminal_status: str | None = None
-        self.terminal_error: dict[str, Any] | None = None
-        if created := as_mapping(info.get("time")).get("created"):
-            self.observe_ts(created)
+        self.max_ts = ""
+        self._action_ids: set[str] = set()
+        self._window: list[str] = []
+        self._message_start: dict[str, int] = {}
+        self.status: str | None = None
+        self.error: dict[str, Any] | None = None
 
-    def clear_terminal_state(self) -> None:
-        self.last_idle_outcome = self.terminal_status = self.terminal_error = None
-
-    def record_error_outcome(self, raw_error: Any, err_info: dict[str, Any]) -> str:
-        status = terminal_status_for_error(raw_error)
-        self.terminal_status = status
-        self.terminal_error = err_info
-        return status
-
-    def record_idle_outcome(self, outcome: Any, raw_error: Any = None) -> None:
-        mapped = map_outcome_status(outcome)
-        idle_err = normalize_error_info(raw_error) if raw_error else None
-        if mapped == "completed":
-            self.last_idle_outcome = "completed"
-            self.terminal_status = self.terminal_error = None
-        elif idle_err is not None:
-            self.terminal_error = idle_err
-            err_status = terminal_status_for_error(raw_error)
-            if mapped == "cancelled":
-                self.last_idle_outcome = mapped
-            elif err_status in ("context_limit", "cancelled") or not mapped:
-                self.terminal_status = err_status
-                self.last_idle_outcome = None if err_status == "context_limit" else err_status
-            else:
-                self.last_idle_outcome = mapped
-        elif mapped:
-            if mapped == "failed" and self.terminal_status == "context_limit":
-                self.last_idle_outcome = None
-            else:
-                if mapped != "failed":
-                    self.terminal_error = None
-                self.last_idle_outcome = mapped
-
-    def next_event_id(self, prefix: str) -> str:
-        self._seq += 1
-        return f"{prefix}-{self._seq}"
-
-    def unique_action_id(self, base_id: str) -> str:
-        clean = base_id.strip() or self.next_event_id("oc-call")
-        cand, suffix = clean, 2
-        while cand in self.seen_action_ids:
-            cand, suffix = f"{clean}#{suffix}", suffix + 1
-        self.seen_action_ids.add(cand)
-        return cand
-
-    def observe_ts(self, raw_ts: Any) -> str:
-        if norm := normalize_opencode_timestamp(raw_ts):
-            if not self.first_ts:
-                self.first_ts = norm
-                self._backfill_empty_ts(norm)
-            self.max_ts = clamp_end_time(self.max_ts, norm) if self.max_ts else norm
-            return norm
+    def observe(self, raw: Any) -> str:
+        if ts := iso_time(raw):
+            self.max_ts = later_time(self.max_ts, ts)
+            return ts
         return ""
 
-    def _backfill_empty_ts(self, fill_ts: str) -> None:
-        for rec in self.empty_ts_events:
-            ev = rec["event"]
-            ev["timestamp"] = fill_ts
-            if isinstance(step := ev.get("step"), dict):
-                if not step.get("start_time"):
-                    step["start_time"] = fill_ts
-                for act in step.get("actions") or ():
-                    if isinstance(act, dict) and not act.get("start_time"):
-                        act["start_time"] = fill_ts
-            if isinstance(act := ev.get("action"), dict) and not act.get("end_time"):
-                act["end_time"] = fill_ts
-        self.empty_ts_events.clear()
-
-    def emit(
-        self,
-        prefix: str,
-        ts: str,
-        *,
-        event_id: str = "",
-        response_id: str | None = None,
-        track_step_window: bool = True,
-        **payload: Any,
-    ) -> dict[str, Any]:
-        eff_ts = ts or self.max_ts
-        ev_id = event_id or self.next_event_id(prefix)
-        clean_payload = {k: _scrub_nonfinite(v) for k, v in payload.items()}
+    def emit(self, prefix: str, ts: str, *, response_id: str | None = None, **payload: Any) -> None:
+        event_id = f"{prefix}-{len(self.events) + 1}"
         rec = make_atif_event(
             session_id=self.session_id,
             trajectory_id=self.trajectory_id,
-            event_id=ev_id,
-            timestamp=eff_ts,
+            event_id=event_id,
+            timestamp=ts or self.max_ts,
             response_id=response_id,
-            **clean_payload,
+            **payload,
         )
         self.events.append(rec)
-        if not eff_ts:
-            self.empty_ts_events.append(rec)
-        if "step" in payload and track_step_window:
-            self._window_first_step_event_id = self._window_first_step_event_id or ev_id
-            self._window_last_step_event_id = ev_id
-        return rec
+        if "step" in payload:
+            self._window.append(event_id)
 
-    def _build_trajectory_extensions(self) -> dict[str, Any]:
-        ext: dict[str, Any] = {"schema_version": self.schema_version}
-        for src_k, dst_k in (
-            ("projectID", "project_id"),
-            ("project_id", "project_id"),
-            ("slug", "slug"),
-            ("share_url", "share_url"),
-            ("subpath", "subpath"),
-        ):
-            if isinstance(val := self.info.get(src_k), str) and val.strip():
-                ext[dst_k] = val.strip()
-        fork = self.info.get("fork")
-        boundary = fork.get("boundary") if isinstance(fork, Mapping) else None
-        if boundary is None:
-            boundary = self.info.get("fork_boundary")
-        if boundary:
-            ext["fork_boundary"] = dict(boundary) if isinstance(boundary, Mapping) else boundary
-        return {OPENCODE_EXT_NAMESPACE: ext}
-
-    def ensure_header(
-        self,
-        ts: str,
-        *,
-        model_id: str = "",
-        provider_id: str = "",
-        variant: str = "",
-        agent_role: str = "",
-        cwd: str = "",
-    ) -> None:
-        if not self.header_emitted:
-            if model_id and not self.model_id:
-                self.model_id, self.provider_id, self.variant = model_id, provider_id, variant
-            elif model_id and model_id == self.model_id:
-                self.provider_id = self.provider_id or provider_id
-                self.variant = self.variant or variant
-            self.agent_role = self.agent_role or agent_role
-            self.cwd = self.cwd or cwd
-
-            agent: dict[str, Any] = {"name": AGENT_NAME}
-            if self.version:
-                agent["version"] = self.version
-            if self.agent_role:
-                agent["role"] = self.agent_role
-            if self.model_id:
-                agent["model"] = build_model_meta(self.model_id, self.provider_id, self.variant)
-                self._emitted_model_has_params = bool(self.variant)
-            patch: dict[str, Any] = {
-                "agent": agent,
-                "extensions": self._build_trajectory_extensions(),
-            }
-            if title := str(self.info.get("title") or "").strip():
-                patch["title"] = title
-            if env := build_environment(self.cwd, vcs=self.vcs):
-                patch["environments"] = [env]
-
-            parent_id = str(first_present(self.info, "parentID", "parent_id") or "").strip()
-            fork_obj = self.info.get("fork")
-            fork_sid = str(
-                (
-                    first_present(fork_obj, "sessionID", "sessionId", "session_id")
-                    if isinstance(fork_obj, Mapping)
-                    else None
-                )
-                or self.info.get("fork_session_id")
-                or ""
-            ).strip()
-            if parent_id and parent_id != self.trajectory_id:
-                patch["parent_trajectory_id"], patch["parent_reason"] = parent_id, "subagent"
-            elif fork_sid and fork_sid != self.trajectory_id:
-                patch["parent_trajectory_id"], patch["parent_reason"] = fork_sid, "fork"
-            self.emit("oc-init", ts, trajectory=patch)
-            self.header_emitted = True
+    def header(self, ts: str) -> None:
+        if self.events:
             return
+        info = self.info
+        agent: dict[str, Any] = {"name": AGENT_NAME}
+        if self.version:
+            agent["version"] = self.version
+        if self.role:
+            agent["role"] = self.role
+        if self.model[0]:
+            agent["model"] = model_meta(self.model)
+        ext: dict[str, Any] = {"schema_version": self.schema}
+        share = as_str(as_mapping(info.get("share")).get("url"))
+        for key, val in (
+            ("project_id", as_str(info.get("projectID"))),
+            ("slug", as_str(info.get("slug"))),
+            ("share_url", share),
+            ("subpath", as_str(info.get("subpath")) or as_str(info.get("path"))),
+        ):
+            if val:
+                ext[key] = val
+        fork = as_mapping(info.get("fork"))
+        if boundary := as_mapping(fork.get("boundary")):
+            ext["fork_boundary"] = dict(boundary)
+        patch: dict[str, Any] = {"agent": agent, "extensions": {OPENCODE_EXT_NAMESPACE: ext}}
+        if title := as_str(info.get("title")):
+            patch["title"] = title
+        if env := self._environment():
+            patch["environments"] = [env]
+        if (parent := as_str(info.get("parentID"))) and parent != self.trajectory_id:
+            patch["parent_trajectory_id"], patch["parent_reason"] = parent, "subagent"
+            if self.parent_action_id:
+                patch["parent_action_id"] = self.parent_action_id
+        elif (origin := as_str(fork.get("sessionID"))) and origin != self.trajectory_id:
+            patch["parent_trajectory_id"], patch["parent_reason"] = origin, "fork"
+        self.header_role, self.header_model, self.header_cwd = self.role, self.model, self.cwd
+        self.emit("oc-init", ts, trajectory=patch)
 
-        inc_agent: dict[str, Any] = {}
-        if model_id:
-            model_changed = model_id != self.model_id
-            prov_changed = bool(provider_id) and provider_id != self.provider_id
-            var_changed = bool(variant) and variant != self.variant
-            if model_changed or prov_changed or var_changed:
-                skip_traj_model = bool(model_changed and self.provider_id and not provider_id)
-                if model_changed:
-                    self.model_id, self.provider_id, self.variant = model_id, provider_id, variant
-                else:
-                    if prov_changed:
-                        self.provider_id = provider_id
-                    if var_changed:
-                        self.variant = variant
-                if not skip_traj_model:
-                    clear_params = bool(self._emitted_model_has_params and not self.variant)
-                    self._emitted_model_has_params = bool(self.variant)
-                    inc_agent["name"] = AGENT_NAME
-                    inc_agent["model"] = build_model_meta(
-                        self.model_id,
-                        self.provider_id,
-                        self.variant,
-                        clear_parameters=clear_params,
-                    )
-        if agent_role and agent_role != self.agent_role:
-            self.agent_role = agent_role
-            inc_agent["name"], inc_agent["role"] = AGENT_NAME, agent_role
-        inc_patch: dict[str, Any] = {"agent": inc_agent} if inc_agent else {}
-        if cwd and cwd != self.cwd:
+    def _environment(self) -> dict[str, Any] | None:
+        root = as_str(as_mapping(self.vcs).get("root_dir")).replace("\\", "/").rstrip("/")
+        cwd = self.cwd.replace("\\", "/")
+        inside = not (root and cwd) or cwd == root or cwd.startswith(f"{root}/")
+        return build_environment(self.cwd, self.vcs if inside else None)
+
+    def begin_message(self, message_id: str, ts: str) -> None:
+        self.header(ts)
+        if message_id:
+            self._message_start[message_id] = len(self._window)
+
+    def set_context(self, *, model: Model = NO_MODEL, role: str = "", cwd: str = "") -> None:
+        """Track the active model, agent, and working directory."""
+        if model[0]:
+            self.model = model
+        if role:
+            self.role = role
+        if cwd:
             self.cwd = cwd
-            if env := build_environment(self.cwd, vcs=self.vcs):
-                inc_patch["environments"] = [env]
-        if inc_patch:
-            self.emit("oc-meta", ts, trajectory=inc_patch)
 
-    def emit_instant_step(
-        self,
-        prefix: str,
-        ts: str,
-        *,
-        source: str,
-        content: list[dict[str, Any]] | None = None,
-        extensions: dict[str, Any] | None = None,
-        error: dict[str, Any] | None = None,
-        stop_reason: str = "",
+    def set_status(self, status: str | None, error: dict[str, Any] | None = None) -> None:
+        self.status = status
+        self.error = error if status not in (None, "completed", "running") else None
+
+    def record_error(self, error: dict[str, Any], status: str | None = None) -> None:
+        derived = status_for_error(error)
+        if status in (None, "failed"):
+            status = derived
+        self.set_status(status, error)
+
+    def step(
+        self, prefix: str, ts: str, source: str, content: list[dict[str, Any]], **extra: Any
     ) -> None:
-        step: dict[str, Any] = {"source": source}
+        body: dict[str, Any] = {"source": source}
         if content:
-            step["content"] = content
-        if error is not None:
-            step["error"] = error
-        if stop_reason:
-            step["stop_reason"] = stop_reason
-        if extensions:
-            step["extensions"] = extensions
+            body["content"] = content
         if ts:
-            step["start_time"] = step["end_time"] = ts
-        self.emit(prefix, ts, step=step)
+            body["start_time"] = body["end_time"] = ts
+        body.update({k: v for k, v in extra.items() if v})
+        self.emit(prefix, ts, step=body)
 
-    def emit_compaction(
-        self,
-        ts: str,
-        *,
-        trigger: str,
-        summary: str = "",
-        metrics: dict[str, Any] | None = None,
-        error: dict[str, Any] | None = None,
-        failed: bool = False,
-        stop_reason: str = "errored",
-    ) -> None:
-        comp: dict[str, Any] = {"trigger": trigger}
-        if not failed:
-            comp["boundary"] = "replace"
-            if self._window_first_step_event_id:
-                comp["event_id_start"] = self._window_first_step_event_id
-            if self._window_last_step_event_id:
-                comp["event_id_end"] = self._window_last_step_event_id
-        if summary:
-            comp["summary"] = summary
-        step: dict[str, Any] = {"source": "system", "compaction": comp}
-        if summary:
-            step["content"] = [{"type": "text", "text": summary}]
-        if ts:
-            step["start_time"] = step["end_time"] = ts
-        if metrics is not None:
-            step["metrics"] = metrics
-        if failed:
-            step["stop_reason"] = stop_reason
-            if error is not None:
-                step["error"] = error
-        self.emit("oc-compact", ts, track_step_window=False, step=step)
-        if not failed:
-            self._window_first_step_event_id = self._window_last_step_event_id = None
+    def extension(self, **data: Any) -> dict[str, Any]:
+        return {OPENCODE_EXT_NAMESPACE: {k: v for k, v in data.items() if v}}
 
-    def prepare_tool_pair(
+    def system_text(self, prefix: str, ts: str, text: str, **ext: Any) -> None:
+        self.step(
+            prefix, ts, "system", [{"type": "text", "text": text}], extensions=self.extension(**ext)
+        )
+
+    def action_id(self, call_id: str = "") -> str:
+        base = call_id or f"oc-call-{len(self._action_ids) + 1}"
+        action_id, n = base, 1
+        while action_id in self._action_ids:
+            n += 1
+            action_id = f"{base}#{n}"
+        self._action_ids.add(action_id)
+        return action_id
+
+    def tool_action(
         self,
         *,
-        raw_call_id: str,
-        tool_name: str,
-        state: Mapping[str, Any],
-        fallback_ts: str,
-        executed: bool | None = None,
-        time_obj: Mapping[str, Any] | None = None,
-        omit_unknown_errored: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
-        action_id = self.unique_action_id(raw_call_id)
-        status = str(state.get("status") or "").lower()
-        args = parse_tool_args(state["input"]) if state.get("input") is not None else {}
-        metadata = unwrap_tool_metadata(
-            state.get("metadata") if isinstance(state.get("metadata"), Mapping) else None
-        )
-        st_time, top_time = as_mapping(state.get("time")), as_mapping(time_obj)
-        start_ts = (
-            self.observe_ts(
-                first_present(st_time, "start", "created")
-                or first_present(top_time, "ran", "created", "start")
-            )
-            or fallback_ts
-        )
-        output_parts, output_text = extract_tool_output_parts(state)
-        ec = extract_exit_code(metadata)
+        call_id: str,
+        name: str,
+        args: dict[str, Any],
+        status: str,
+        start: Any,
+        end: Any,
+        fallback: str,
+        meta: Mapping[str, Any],
+        output: list[dict[str, Any]],
+        error: Any = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        action_id = self.action_id(call_id)
+
+        tool = name.lower()
+        start_ts = self.observe(start) or fallback
+        err = normalize_error_info(error) if status == "error" else None
+        text = "\n".join(p["text"] for p in output if "text" in p)
         canon = normalize_opencode_action(
-            tool_name,
+            name,
             args,
             cwd=self.cwd,
-            exit_code=ec,
-            metadata=metadata,
-            output_text=output_text,
-            exclude_tid=self.trajectory_id,
+            metadata=meta,
+            output_text=text or as_str(as_mapping(err).get("message")),
+            session_id=as_str(self.info.get("id")),
         )
         decl: dict[str, Any] = {
             "action_id": action_id,
-            "type": map_tool_action_type(tool_name),
-            "name": tool_name,
+            "type": "user_interaction" if tool == "question" else "tool",
+            "name": name,
             "arguments": args,
         }
-        if executed is True:
-            decl["executor"] = "provider"
         if canon is not None:
             decl["canonical"] = canon
-            if canon.get("type") == "subagent" and (
-                (
-                    isinstance(metadata, Mapping)
-                    and str(metadata.get("status") or "").strip().lower() == "running"
-                )
-                or "working in the background" in output_text.lower()
-            ):
-                decl["task_detached"] = True
-                sub = canon.get("subagent")
-                if isinstance(sub, Mapping) and (
-                    child_tid := str(sub.get("trajectory_id") or "").strip()
-                ):
-                    decl["task_id"] = child_tid
+        if status == "completed" and (task := _detached_task(tool, meta, canon)):
+            decl["task_detached"], decl["task_id"] = True, task
         if start_ts:
             decl["start_time"] = start_ts
         if status not in ("completed", "error"):
-            return decl, None, start_ts
+            return decl, None
 
-        end_raw = first_present(st_time, "end", "completed") or first_present(
-            top_time, "completed", "end"
-        )
-        end_ts = clamp_end_time(start_ts, self.observe_ts(end_raw) or start_ts)
-        patch: dict[str, Any] = {"action_id": action_id}
-        if output_parts:
-            patch["output"] = output_parts
+        end_ts = later_time(start_ts, self.observe(end))
+        result: dict[str, Any] = {"action_id": action_id}
+        if output:
+            result["output"] = output
         if status == "error":
-            errored, err_info, approval = classify_tool_error(
-                state.get("error"), decision_time=end_ts
-            )
-            patch["errored"] = errored
-            if err_info is not None:
-                patch["error"] = err_info
-            if approval is not None:
-                patch["approval"] = approval
-        else:
-            ctype = canon.get("type") if isinstance(canon, Mapping) else None
-            if ctype in EXIT_CODE_CANONICAL_TYPES and ec is not None and ec != 0:
-                patch["errored"] = True
-                patch["error"] = {"message": f"Command exited with code {ec}"}
-            elif not (omit_unknown_errored and ec is None):
-                patch["errored"] = False
+            err = err or {"message": "Tool execution failed"}
+            result["errored"], result["error"] = True, err
+            if approval := tool_approval(err, end_ts):
+                result["approval"] = approval
+        elif (tool in SHELL_TOOLS or tool == "execute") and (
+            failure := metadata_failure(meta, text)
+        ):
+            result["errored"], result["error"] = True, {"message": failure}
+        elif not (tool in SHELL_TOOLS and meta.get("exit", 0) is None):
+            result["errored"] = False
         if end_ts:
-            patch["end_time"] = end_ts
-        return decl, patch, end_ts
+            result["end_time"] = end_ts
+        return decl, result
 
-    def emit_agent_step(
+    def finish_tools(self, results: Iterable[dict[str, Any]]) -> None:
+        for result in results:
+            self.emit("oc-tool", result.get("end_time", ""), action=result)
+
+    def agent_step(
         self,
-        acc: _TurnAccumulator,
+        turn: Turn,
         *,
-        start_ts: str,
+        message_id: str,
         end_ts: str = "",
         role: str = "",
-        model_tuple: tuple[str, str, str] = ("", "", ""),
+        model: Model = NO_MODEL,
         finish: Any = None,
-        err_info: dict[str, Any] | None = None,
-        raw_error: Any = None,
+        error: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
-        response_id: str = "",
-        extensions: dict[str, Any] | None = None,
+        snapshot: Mapping[str, Any] | None = None,
     ) -> None:
-        mid, pid, var = model_tuple
-        err_src = raw_error if raw_error is not None else err_info
-        aborted = is_aborted_error(err_src) if err_info is not None else False
-        overflow = is_context_overflow_error(err_src) if err_info is not None else False
-        stop_reason = normalize_stop_reason(
-            finish,
-            has_tools=bool(acc.actions),
-            has_error=err_info is not None,
-            is_aborted=aborted,
-            is_context_overflow=overflow,
-        )
-        if not acc.has_content() and err_info is None and metrics is None and not stop_reason:
+        stop = normalize_stop_reason(finish, error, has_tools=bool(turn.actions))
+        if not (turn.content or error or metrics or stop):
             return
-        self.last_idle_outcome = None
-        step: dict[str, Any] = {"source": "agent"}
-        if role:
-            step["agent_name"] = role
-        if mid:
-            step["model"] = build_model_meta(mid, pid, var)
-        if acc.content_parts:
-            step["content"] = acc.content_parts
-        if acc.actions:
-            step["actions"] = acc.actions
-        if err_info is not None:
-            step["error"] = err_info
-            self.terminal_status = terminal_status_for_error(err_src)
-            self.terminal_error = err_info
-        elif stop_reason != "errored":
-            self.terminal_status = self.terminal_error = None
-        if stop_reason:
-            step["stop_reason"] = stop_reason
-        if metrics is not None:
-            step["metrics"] = metrics
-        if extensions:
-            step["extensions"] = extensions
-        eff_start = start_ts or self.max_ts
-        if start_ts:
-            step["start_time"] = start_ts
+        body: dict[str, Any] = {"source": "agent"}
+        if model[0]:
+            body["model"] = model_meta(model)
+        if turn.content:
+            body["content"] = turn.content
+        if turn.actions:
+            body["actions"] = turn.actions
+        if error is not None:
+            body["error"] = error
+            self.record_error(error)
+        else:
+            self.set_status(None)
+        if stop:
+            body["stop_reason"] = stop
+        if metrics:
+            body["metrics"] = metrics
+        if turn.ts:
+            body["start_time"] = turn.ts
         if end_ts:
-            step["end_time"] = clamp_end_time(eff_start, end_ts)
+            body["end_time"] = later_time(turn.ts, end_ts)
+        ext = self.extension(
+            agent=role if role != self.header_role else "",
+            patches=turn.patches,
+            snapshot=dict(snapshot) if snapshot and snapshot.get("files") else None,
+        )[OPENCODE_EXT_NAMESPACE]
+        if ext:
+            body["extensions"] = {OPENCODE_EXT_NAMESPACE: ext}
+        self.emit(
+            "oc-agent",
+            turn.ts,
+            response_id=message_id or f"oc-turn-{len(self.events) + 1}",
+            step=body,
+        )
+        self.finish_tools(turn.results)
 
-        eff_rid: str | None = None
-        if (clean_rid := response_id.strip()) and clean_rid not in self._seen_response_ids:
-            self._seen_response_ids.add(clean_rid)
-            eff_rid = clean_rid
-        self.emit("oc-agent", start_ts, response_id=eff_rid, step=step)
-        for comp_patch, comp_ts in acc.completions:
-            self.emit("oc-tool", comp_ts, action=comp_patch)
+    def compaction(
+        self,
+        ts: str,
+        *,
+        manual: bool,
+        summary: str = "",
+        keep_id: str = "",
+        model: Model = NO_MODEL,
+        metrics: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+        failed: bool = False,
+        recent: str = "",
+        provider_window: Any = None,
+    ) -> None:
+        self.header(ts)
+        comp: dict[str, Any] = {"trigger": "manual" if manual else "limit"}
+        content: list[dict[str, Any]] = []
+        extra: dict[str, Any] = {"compaction": comp, "metrics": metrics}
+        if model[0]:
+            extra["model"] = model_meta(model)
+        if failed:
+            extra["error"] = error
+            extra["stop_reason"] = error_stop_reason(error)
+        else:
+            # Steps from ``keep_id`` onward survive the compaction verbatim.
+            cut = self._message_start.get(keep_id, len(self._window))
+            comp["boundary"] = "replace"
+            if cut:
+                comp["event_id_start"], comp["event_id_end"] = (
+                    self._window[0],
+                    self._window[cut - 1],
+                )
+            self._window = self._window[cut:]
+            self._message_start = {k: v - cut for k, v in self._message_start.items() if v >= cut}
+            if summary:
+                comp["summary"] = summary
+                append_text(content, summary)
+            append_text(content, recent)
+            if provider_window:
+                comp["extensions"] = self.extension(provider_window=provider_window)
+        self.step("oc-compact", ts, "system", content, **extra)
 
     def finalize(self) -> list[dict[str, Any]]:
-        if not self.events:
+        if len(self.events) <= 1:
             return []
-        if self.empty_ts_events:
-            self._backfill_empty_ts(self.first_ts or EPOCH_ISO)
-        end_patch: dict[str, Any] = {}
-        end_status = self.last_idle_outcome or self.terminal_status or self._info_outcome
-        if end_status is not None:
-            end_patch["status"] = end_status
-        if self.terminal_error is not None and end_status != "completed":
-            end_patch["error"] = self.terminal_error
-        if end_patch:
-            self.emit(
-                "oc-end",
-                self.max_ts or EPOCH_ISO,
-                trajectory=end_patch,
-            )
+        patch: dict[str, Any] = {}
+        agent: dict[str, Any] = {}
+        if self.model[0] and self.model != self.header_model:
+            meta = model_meta(self.model)
+            if self.header_model[2] and not self.model[2]:
+                meta["parameters"] = {}
+            agent["model"] = meta
+        if self.role and self.role != self.header_role:
+            agent["role"] = self.role
+        if agent:
+            patch["agent"] = agent
+        if self.cwd and self.cwd != self.header_cwd:
+            patch["environments"] = [self._environment()]
+        patch["status"] = self.status or "completed"
+        if self.error is not None:
+            patch["error"] = self.error
+        self.emit("oc-end", self.max_ts, trajectory=patch)
         return self.events
 
 
-__all__ = [
-    "AGENT_NAME",
-    "OPENCODE_EXT_NAMESPACE",
-    "_OpenCodeEventBuilder",
-    "clamp_end_time",
-    "duration_ms_from_epoch",
-    "duration_ms_from_iso",
-]
+def location_dir(location: Any) -> str:
+    """Return the directory of a V2 ``Location.Ref``."""
+    return as_str(as_mapping(location).get("directory"))

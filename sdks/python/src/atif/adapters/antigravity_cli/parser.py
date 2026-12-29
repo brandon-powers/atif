@@ -27,6 +27,7 @@ from atif.adapters._common._helpers import (
     UUID_FULL_RE,
     extract_last_uuid,
     fallback_id,
+    is_opencode_export,
     normalize_timestamp,
 )
 
@@ -111,21 +112,7 @@ def _is_excluded_line(obj: Mapping[str, Any]) -> bool:
         return True
     if isinstance(obj.get("session"), Mapping) and isinstance(obj.get("items"), list):
         return True
-    info = obj.get("info")
-    if (
-        isinstance(info, Mapping)
-        and isinstance(obj.get("messages"), list)
-        and (
-            (
-                str(info.get("id") or "").startswith("ses_")
-                and (not obj["messages"] or isinstance(info.get("time"), Mapping))
-            )
-            or (
-                isinstance(info.get("time"), Mapping)
-                and any(k in info for k in ("projectID", "directory", "location"))
-            )
-        )
-    ):
+    if is_opencode_export(obj):
         return True
     if isinstance(obj.get("role"), str) and isinstance(obj.get("message"), Mapping):
         return True

@@ -1443,6 +1443,8 @@ def run_open_store(
                 self_contained=self_contained,
                 normalizer=normalizer,
             )
+        for src in ref.source_files():
+            _check_not_same_path(src, Path(destination).expanduser())
         target_spec, _, _ = _resolve_target(registry, to_format)
         info = registry.info_for(st)
         rt_id = adapter_runtime_id(info)
