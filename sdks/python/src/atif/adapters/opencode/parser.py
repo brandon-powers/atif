@@ -17,9 +17,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -203,10 +204,91 @@ def parse_opencode_stream(
     ]
 
 
+def _parse_json_line(raw_line: bytes, *, strip_bom: bool = False) -> dict[str, Any] | None:
+    text = raw_line.decode("utf-8", errors="replace").strip()
+    if strip_bom:
+        text = text.lstrip("\ufeff").strip()
+    if not text.startswith("{"):
+        return None
+    parsed = load_json(text)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _iter_json_lines(stream: Any) -> Iterator[dict[str, Any]]:
+    for line in stream:
+        if line.strip() and (obj := _parse_json_line(line)) is not None:
+            yield obj
+
+
+def _run_payloads(grouped: dict[str, list[dict[str, Any]]]) -> Iterator[OpenCodeSessionPayload]:
+    for sid in list(grouped):
+        yield OpenCodeSessionPayload("run-json", {"id": sid}, events=grouped.pop(sid))
+
+
+def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
+    """Stream JSONL line by line, returning ``(multi_session, payloads_or_raw_bytes)``.
+
+    Returns ``(False, raw_bytes)`` when the first non-empty line is not one JSON object, so the
+    caller can fall back to buffered parsing of pretty-printed JSON or an array.
+    """
+    first_line = b""
+    while chunk := stream.readline():
+        if chunk.strip():
+            first_line = chunk
+            break
+    if not first_line:
+        return False, iter(())
+    if first_line.startswith(SQLITE_MAGIC):
+        raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
+
+    first_obj = _parse_json_line(first_line, strip_bom=True)
+    if first_obj is None:
+        return False, first_line + stream.read()
+
+    if is_opencode_export(first_obj):
+        second_export: dict[str, Any] | None = None
+        grouped_tail: dict[str, list[dict[str, Any]]] = {}
+        for obj in _iter_json_lines(stream):
+            if is_opencode_export(obj):
+                second_export = obj
+                break
+            if _is_run_json(obj):
+                grouped_tail.setdefault(obj["sessionID"].strip(), []).append(obj)
+
+        def _yield_exports() -> Iterator[OpenCodeSessionPayload]:
+            yield _export_payload(first_obj)
+            if second_export is not None:
+                yield _export_payload(second_export)
+                for obj in _iter_json_lines(stream):
+                    if is_opencode_export(obj):
+                        yield _export_payload(obj)
+                    elif _is_run_json(obj):
+                        grouped_tail.setdefault(obj["sessionID"].strip(), []).append(obj)
+            yield from _run_payloads(grouped_tail)
+
+        return (second_export is not None or bool(grouped_tail)), _yield_exports()
+
+    trailing_exports: list[dict[str, Any]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
+        if is_opencode_export(obj):
+            trailing_exports.append(obj)
+        elif _is_run_json(obj):
+            grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
+
+    def _yield_groups() -> Iterator[OpenCodeSessionPayload]:
+        for exp in trailing_exports:
+            yield _export_payload(exp)
+        yield from _run_payloads(grouped)
+
+    return ((len(trailing_exports) + len(grouped)) > 1), _yield_groups()
+
+
 __all__ = [
     "RUN_JSON_EVENT_TYPES",
     "SQLITE_MAGIC",
     "OpenCodeSessionPayload",
+    "iter_opencode_stream_payloads",
     "load_json",
     "looks_like_opencode",
     "parse_opencode_stream",

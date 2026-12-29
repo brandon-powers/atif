@@ -696,14 +696,13 @@ def child_action_ids(events: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     return found
 
 
-def translate_opencode_to_atif_events(
-    raw: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
+def translate_opencode_payloads(
+    payloads: Sequence[OpenCodeSessionPayload],
     *,
     session_id: str = "",
     trajectory_id: str = "",
 ) -> list[dict[str, Any]]:
-    """Parse and translate an OpenCode export JSON, export JSONL, or run JSONL into ATIF events."""
-    payloads = parse_opencode_stream(raw)
+    """Translate parsed OpenCode sessions, linking child trajectories to parent actions."""
     if len(payloads) == 1:
         return translate_opencode_session_to_atif_events(
             payloads[0], session_id=session_id, trajectory_id=trajectory_id
@@ -734,10 +733,23 @@ def translate_opencode_to_atif_events(
     return out
 
 
+def translate_opencode_to_atif_events(
+    raw: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
+    *,
+    session_id: str = "",
+    trajectory_id: str = "",
+) -> list[dict[str, Any]]:
+    """Parse and translate an OpenCode export JSON, export JSONL, or run JSONL into ATIF events."""
+    return translate_opencode_payloads(
+        parse_opencode_stream(raw), session_id=session_id, trajectory_id=trajectory_id
+    )
+
+
 __all__ = [
     "AGENT_NAME",
     "OPENCODE_EXT_NAMESPACE",
     "child_action_ids",
+    "translate_opencode_payloads",
     "translate_opencode_session_to_atif_events",
     "translate_opencode_to_atif_events",
 ]

@@ -2,8 +2,8 @@ OpenCode fixture provenance
 
 Real sessions were captured with OpenCode's built-in models. The usual model is
 opencode/muse-ember-1.1-free. Model-switch and fork sessions continue on
-opencode/deepseek-v4.1-flash-free. Paths inside the files are the capture machine's
-directories.
+opencode/deepseek-v4.1-flash-free. Local capture paths are replaced with
+placeholders under /work/opencode, /work/opencode-scripted, and /work/atif.
 
 Scripted sessions still in use, from the earlier fake provider:
 - v1_legacy.jsonl: OpenCode 1.2.0, model fake-1. A real 1.2.0 run hit the free usage limit.

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -27,10 +28,12 @@ from atif import adapters
 from atif.adapters._common._helpers import is_opencode_export, parse_json_or_jsonl
 from atif.adapters.opencode.parser import (
     SQLITE_MAGIC,
+    iter_opencode_stream_payloads,
     load_json,
     looks_like_opencode,
     parse_opencode_stream,
 )
+from atif.adapters.opencode.translator import translate_opencode_to_atif_events
 from atif.errors import UnsupportedFormatError
 
 from .helpers_opencode import CAPTURES, FIXTURES, convert, encode, fixture, load_export, load_run
@@ -161,3 +164,81 @@ def test_shared_jsonl_parser_keeps_unicode_line_separators() -> None:
     raw = json.dumps({"t": "a\u2028b"}, ensure_ascii=False) + '\n{"t": "c"}'
     _, lines, _ = parse_json_or_jsonl(raw)
     assert [line["t"] for line in lines] == ["a\u2028b", "c"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "rel", "field"),
+    [
+        ("claude-code", "claude_code/minimal.jsonl", "content"),
+        ("codex", "codex/minimal.jsonl", "text"),
+    ],
+)
+def test_unicode_line_separator_does_not_change_other_adapters(
+    agent: str, rel: str, field: str
+) -> None:
+    path = FIXTURES.parent / rel
+    original = path.read_text(encoding="utf-8")
+    lines = []
+    injected = False
+    for line in original.split("\n"):
+        if not injected and line.strip():
+            obj = json.loads(line)
+            target = obj.get("message") if agent == "claude-code" else obj.get("payload")
+            if isinstance(target, dict) and isinstance(target.get(field), str):
+                target[field] = "a\u2028" + target[field]
+                line = json.dumps(obj, ensure_ascii=False)
+                injected = True
+            elif isinstance(target, dict) and isinstance(target.get("content"), list):
+                item = target["content"][0]
+                if isinstance(item, dict) and isinstance(item.get(field), str):
+                    item[field] = "a\u2028" + item[field]
+                    line = json.dumps(obj, ensure_ascii=False)
+                    injected = True
+        lines.append(line)
+    raw = "\n".join(lines)
+    assert injected and "\u2028" in raw
+    _, parsed, _ = parse_json_or_jsonl(raw)
+    assert len(parsed) == len([ln for ln in original.split("\n") if ln.strip()])
+    assert adapters.detect_adapter_bytes(raw.encode()) == agent
+    assert list(adapters.iter_events_bytes(original.encode(), from_format=agent))
+    assert list(adapters.iter_events_bytes(raw.encode(), from_format=agent))
+
+
+def _stream(blob: bytes) -> tuple[bool, Any]:
+    return iter_opencode_stream_payloads(io.BytesIO(blob))
+
+
+def test_stream_payloads_and_buffered_parity() -> None:
+    empty_multi, empty_payloads = _stream(b"\n  \n")
+    assert empty_multi is False and list(empty_payloads) == []
+
+    with pytest.raises(UnsupportedFormatError):
+        _stream(SQLITE_MAGIC + b"\x00" * 32)
+
+    export = fixture("minimal").read_bytes()
+    multi, payloads = _stream(export if export.endswith(b"\n") else export + b"\n")
+    assert multi is False
+    assert [p.info["id"] for p in payloads] == [load_export("minimal")["info"]["id"]]
+
+    pretty = json.dumps(load_export("minimal"), indent=2).encode()
+    pretty_multi, pretty_raw = _stream(pretty)
+    assert pretty_multi is False and pretty_raw == pretty
+    assert list(adapters.iter_events_bytes(pretty, from_format="opencode")) == (
+        translate_opencode_to_atif_events(pretty)
+    )
+
+    run = fixture("run_json").read_bytes()
+    run_multi, run_payloads = _stream(run)
+    assert run_multi is False
+    assert [p.schema_version for p in run_payloads] == ["run-json"]
+    assert list(adapters.iter_events_bytes(run, from_format="opencode")) == (
+        translate_opencode_to_atif_events(run)
+    )
+
+    mixed = export.rstrip() + b"\n" + run
+    mixed_multi, mixed_payloads = _stream(mixed)
+    assert mixed_multi is True
+    assert [p.schema_version for p in mixed_payloads] == ["v2", "run-json"]
+    assert list(adapters.iter_events_bytes(mixed, from_format="opencode")) == (
+        translate_opencode_to_atif_events(mixed)
+    )

@@ -12,7 +12,7 @@ CREATE TABLE `project` (
           `sandboxes` text NOT NULL,
           `commands` text
         , `time_active` integer DEFAULT 0 NOT NULL, `time_archived` integer);
-INSERT INTO project VALUES('91132f59eecf388991a66ba49b7e1a35470c7210', '/tmp/real-oc/suite/proj', 'git', NULL, NULL, NULL, NULL, 1798542747564, 1798542751196, NULL, '[]', NULL, 1798542753260, NULL);
+INSERT INTO project VALUES('91132f59eecf388991a66ba49b7e1a35470c7210', '/work/opencode/suite/proj', 'git', NULL, NULL, NULL, NULL, 1798542747564, 1798542751196, NULL, '[]', NULL, 1798542753260, NULL);
 INSERT INTO project VALUES('global', '/', NULL, NULL, NULL, NULL, NULL, 1798542753189, 1798542753189, NULL, '[]', NULL, 1798542753189, NULL);
 CREATE TABLE `message` (
           `id` text PRIMARY KEY,
@@ -23,9 +23,9 @@ CREATE TABLE `message` (
           CONSTRAINT `fk_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE
         );
 INSERT INTO message VALUES('msg_2c18068eb001JBWLaiYE7Ec73A', 'ses_d3e7f972bffeSQAl3qK9e51nSp', 1798542747883, 1798542748434, '{"role":"user","time":{"created":1798542747883},"agent":"build","model":{"providerID":"opencode","modelID":"muse-ember-1.1-free"},"summary":{"diffs":[]}}');
-INSERT INTO message VALUES('msg_2c1806aad001PBGmxB0N2hRS4G', 'ses_d3e7f972bffeSQAl3qK9e51nSp', 1798542748333, 1798542750541, '{"parentID":"msg_2c18068eb001JBWLaiYE7Ec73A","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/real-oc/suite/proj","root":"/tmp/real-oc/suite/proj"},"cost":0,"tokens":{"total":7698,"input":118,"output":8,"reasoning":32,"cache":{"write":0,"read":7540}},"modelID":"muse-ember-1.1-free","providerID":"opencode","time":{"created":1798542748333,"completed":1798542750541},"finish":"stop"}');
+INSERT INTO message VALUES('msg_2c1806aad001PBGmxB0N2hRS4G', 'ses_d3e7f972bffeSQAl3qK9e51nSp', 1798542748333, 1798542750541, '{"parentID":"msg_2c18068eb001JBWLaiYE7Ec73A","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/work/opencode/suite/proj","root":"/work/opencode/suite/proj"},"cost":0,"tokens":{"total":7698,"input":118,"output":8,"reasoning":32,"cache":{"write":0,"read":7540}},"modelID":"muse-ember-1.1-free","providerID":"opencode","time":{"created":1798542748333,"completed":1798542750541},"finish":"stop"}');
 INSERT INTO message VALUES('msg_2c18076b3001befb5qlAIhUNx7', 'ses_d3e7f8963ffeZPkCkYycf5bfBB', 1798542751411, 1798542751908, '{"role":"user","time":{"created":1798542751411},"agent":"build","model":{"providerID":"opencode","modelID":"muse-ember-1.1-free"},"summary":{"diffs":[]}}');
-INSERT INTO message VALUES('msg_2c1807868001atfMBnRmCJ2V6K', 'ses_d3e7f8963ffeZPkCkYycf5bfBB', 1798542751848, 1798542752846, '{"parentID":"msg_2c18076b3001befb5qlAIhUNx7","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/tmp/real-oc/suite/proj","root":"/tmp/real-oc/suite/proj"},"cost":0,"tokens":{"total":7678,"input":118,"output":8,"reasoning":12,"cache":{"write":0,"read":7540}},"modelID":"muse-ember-1.1-free","providerID":"opencode","time":{"created":1798542751848,"completed":1798542752846},"finish":"stop"}');
+INSERT INTO message VALUES('msg_2c1807868001atfMBnRmCJ2V6K', 'ses_d3e7f8963ffeZPkCkYycf5bfBB', 1798542751848, 1798542752846, '{"parentID":"msg_2c18076b3001befb5qlAIhUNx7","role":"assistant","mode":"build","agent":"build","path":{"cwd":"/work/opencode/suite/proj","root":"/work/opencode/suite/proj"},"cost":0,"tokens":{"total":7678,"input":118,"output":8,"reasoning":12,"cache":{"write":0,"read":7540}},"modelID":"muse-ember-1.1-free","providerID":"opencode","time":{"created":1798542751848,"completed":1798542752846},"finish":"stop"}');
 CREATE TABLE `part` (
           `id` text PRIMARY KEY,
           `message_id` text NOT NULL,
@@ -77,8 +77,8 @@ CREATE TABLE `session` (
           `time_archived` integer,
           CONSTRAINT `fk_session_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
         );
-INSERT INTO session VALUES('ses_d3e7f972bffeSQAl3qK9e51nSp', '91132f59eecf388991a66ba49b7e1a35470c7210', NULL, NULL, 'lucky-moon', '/tmp/real-oc/suite/proj', '', 'Reply with word keep', '1.19.6', NULL, 0, 0, 0, NULL, NULL, 0.0, 118, 8, 32, 7540, 0, NULL, '[{"permission":"question","pattern":"*","action":"deny"},{"permission":"plan_enter","pattern":"*","action":"deny"},{"permission":"plan_exit","pattern":"*","action":"deny"}]', 'build', '{"id":"muse-ember-1.1-free","providerID":"opencode","variant":"default"}', 1798542747860, 1798542750545, NULL, NULL);
-INSERT INTO session VALUES('ses_d3e7f8963ffeZPkCkYycf5bfBB', '91132f59eecf388991a66ba49b7e1a35470c7210', NULL, NULL, 'crisp-moon', '/tmp/real-oc/suite/proj', '', 'Reply with word drop', '1.19.6', NULL, 0, 0, 0, NULL, NULL, 0.0, 118, 8, 12, 7540, 0, NULL, '[{"permission":"question","pattern":"*","action":"deny"},{"permission":"plan_enter","pattern":"*","action":"deny"},{"permission":"plan_exit","pattern":"*","action":"deny"}]', 'build', '{"id":"muse-ember-1.1-free","providerID":"opencode","variant":"default"}', 1798542751388, 1798542752850, NULL, NULL);
+INSERT INTO session VALUES('ses_d3e7f972bffeSQAl3qK9e51nSp', '91132f59eecf388991a66ba49b7e1a35470c7210', NULL, NULL, 'lucky-moon', '/work/opencode/suite/proj', '', 'Reply with word keep', '1.19.6', NULL, 0, 0, 0, NULL, NULL, 0.0, 118, 8, 32, 7540, 0, NULL, '[{"permission":"question","pattern":"*","action":"deny"},{"permission":"plan_enter","pattern":"*","action":"deny"},{"permission":"plan_exit","pattern":"*","action":"deny"}]', 'build', '{"id":"muse-ember-1.1-free","providerID":"opencode","variant":"default"}', 1798542747860, 1798542750545, NULL, NULL);
+INSERT INTO session VALUES('ses_d3e7f8963ffeZPkCkYycf5bfBB', '91132f59eecf388991a66ba49b7e1a35470c7210', NULL, NULL, 'crisp-moon', '/work/opencode/suite/proj', '', 'Reply with word drop', '1.19.6', NULL, 0, 0, 0, NULL, NULL, 0.0, 118, 8, 12, 7540, 0, NULL, '[{"permission":"question","pattern":"*","action":"deny"},{"permission":"plan_enter","pattern":"*","action":"deny"},{"permission":"plan_exit","pattern":"*","action":"deny"}]', 'build', '{"id":"muse-ember-1.1-free","providerID":"opencode","variant":"default"}', 1798542751388, 1798542752850, NULL, NULL);
 CREATE TABLE `kv` (
           `key` text PRIMARY KEY,
           `value` text NOT NULL,
@@ -122,7 +122,7 @@ CREATE TABLE `session_v2` (
           `time_suspended` integer, `resume_attempts` integer DEFAULT 0 NOT NULL, `time_idle` integer, `time_viewed` integer, `idle_outcome` text, `time_busy` integer, `doorbell` integer DEFAULT false NOT NULL,
           CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
         );
-INSERT INTO session_v2 VALUES('ses_d3e7f972bffeSQAl3qK9e51nSp', '91132f59eecf388991a66ba49b7e1a35470c7210', NULL, NULL, NULL, NULL, 'lucky-moon', '/tmp/real-oc/suite/proj', '', 'Reply with word keep', '1.19.6', NULL, 0, 0, 0, NULL, NULL, 0.0, 118, 8, 32, 7540, 0, NULL, NULL, 'build', '{"id":"muse-ember-1.1-free","providerID":"opencode","variant":"default"}', 1798542747860, 1798542750545, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, 0);
+INSERT INTO session_v2 VALUES('ses_d3e7f972bffeSQAl3qK9e51nSp', '91132f59eecf388991a66ba49b7e1a35470c7210', NULL, NULL, NULL, NULL, 'lucky-moon', '/work/opencode/suite/proj', '', 'Reply with word keep', '1.19.6', NULL, 0, 0, 0, NULL, NULL, 0.0, 118, 8, 32, 7540, 0, NULL, NULL, 'build', '{"id":"muse-ember-1.1-free","providerID":"opencode","variant":"default"}', 1798542747860, 1798542750545, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, 0);
 CREATE TABLE "session_message" (
           `id` text PRIMARY KEY,
           `session_id` text NOT NULL,

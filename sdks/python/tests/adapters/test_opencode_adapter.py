@@ -25,13 +25,16 @@ from __future__ import annotations
 import copy
 import io
 import json
+import random
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from atif import adapters
+from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.opencode import OpenCodeAdapter
+from atif.adapters.opencode.translator import translate_opencode_to_atif_events
 
 from .helpers_opencode import (
     actions,
@@ -356,7 +359,7 @@ def test_v2_location_variant_and_reasoning(tmp_path: Path) -> None:
             "id": "msg_loc",
             "type": "location-switched",
             "location": {"directory": "/elsewhere"},
-            "previous": {"location": {"directory": "/tmp/cap/proj"}},
+            "previous": {"location": {"directory": "/work/opencode-scripted/proj"}},
             "time": {"created": created},
         },
     )
@@ -629,3 +632,48 @@ def test_run_json_background_wait_and_late_error(tmp_path: Path) -> None:
     traj, steps = convert([*events, wait, err], tmp_path)
     assert steps[-1]["source"] == "system" and texts(steps[-1]) == "lost"
     assert traj["status"] == "failed"
+
+
+def test_seeded_fuzz_determinism_and_invariants(tmp_path: Path) -> None:
+    rng = random.Random(20261228)
+    translated = 0
+    base_v2 = load_export("minimal")
+    base_v1 = load_export("v1_legacy")
+    base_run = load_run("run_json")
+
+    for i in range(60):
+        mode = i % 3
+        if mode == 0:
+            raw = copy.deepcopy(base_v2)
+            raw["info"]["id"] = f"ses_fz_{i}"
+            msg = raw["messages"][1]
+            msg["tokens"] = {"input": rng.randint(0, 20), "output": rng.randint(0, 8)}
+            if rng.random() > 0.5:
+                msg["finish"] = rng.choice(["stop", "tool-calls", "error", None])
+            if rng.random() > 0.7:
+                msg["error"] = {"type": "aborted", "message": "fuzz"}
+        elif mode == 1:
+            raw = copy.deepcopy(base_v1)
+            raw["info"]["id"] = f"ses_fz_{i}"
+            assistant = next(m for m in raw["messages"] if m["info"]["role"] == "assistant")
+            assistant["info"]["tokens"] = {"input": rng.randint(0, 12), "output": rng.randint(0, 6)}
+            if rng.random() > 0.6:
+                assistant["parts"].append({"type": "retry", "attempt": rng.randint(0, 3)})
+        else:
+            raw = copy.deepcopy(base_run)
+            for ev in raw:
+                ev["sessionID"] = f"ses_fz_{i}"
+                ev["timestamp"] = ev["timestamp"] + rng.randint(-50, 50)
+        events = translate_opencode_to_atif_events(raw)
+        assert events == translate_opencode_to_atif_events(raw)
+        if not events:
+            continue
+        records = validate(events, tmp_path)
+        translated += 1
+        for rec in records:
+            step = rec.get("step") or {}
+            start, end = step.get("start_time"), step.get("end_time")
+            if start and end:
+                s_dt, e_dt = parse_iso_time(start), parse_iso_time(end)
+                assert s_dt is not None and e_dt is not None and s_dt <= e_dt
+    assert translated >= 40

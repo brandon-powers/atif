@@ -34,7 +34,7 @@ from atif.adapters.protocol import (
 )
 from atif.adapters.streams import write_event_stream
 
-from .parser import looks_like_opencode
+from .parser import iter_opencode_stream_payloads, looks_like_opencode
 from .store import (
     OpenCodeStoreSession,
     _is_file,
@@ -42,7 +42,11 @@ from .store import (
     resolve_opencode_db_paths,
     resolved_locations,
 )
-from .translator import AGENT_NAME, translate_opencode_to_atif_events
+from .translator import (
+    AGENT_NAME,
+    translate_opencode_payloads,
+    translate_opencode_to_atif_events,
+)
 
 
 class OpenCodeAdapter:
@@ -80,8 +84,17 @@ class OpenCodeAdapter:
     ) -> Iterator[dict[str, Any]]:
         """Yield ATIF v2.0 ``EventRecord`` dicts parsed from an OpenCode export or JSONL stream."""
         opts = options or ConvertOptions()
-        yield from translate_opencode_to_atif_events(
-            stream.read(), session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
+        sid_opt, tid_opt = opts.session_id or "", opts.trajectory_id or ""
+        multi, payloads_or_raw = iter_opencode_stream_payloads(stream)
+        if isinstance(payloads_or_raw, (bytes, bytearray)):
+            yield from translate_opencode_to_atif_events(
+                payloads_or_raw, session_id=sid_opt, trajectory_id=tid_opt
+            )
+            return
+        yield from translate_opencode_payloads(
+            list(payloads_or_raw),
+            session_id="" if multi else sid_opt,
+            trajectory_id="" if multi else tid_opt,
         )
 
     def import_stream(

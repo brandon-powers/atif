@@ -225,7 +225,8 @@ def test_only_readonly_filesystems_fall_back_to_immutable(tmp_path: Path) -> Non
 
 def test_unrelated_inputs_do_not_break_discovery(tmp_path: Path) -> None:
     claude = FIXTURES.parent / "claude_code" / "minimal.jsonl"
-    assert all(r.agent != "opencode" for r in adapters.discover_sessions(location=claude))
+    with pytest.warns(RuntimeWarning, match="not an OpenCode database or session export"):
+        assert all(r.agent != "opencode" for r in adapters.discover_sessions(location=claude))
     other = tmp_path / "other.db"
     with closing(sqlite3.connect(other)) as conn:
         conn.execute("CREATE TABLE t (x)")
@@ -234,10 +235,14 @@ def test_unrelated_inputs_do_not_break_discovery(tmp_path: Path) -> None:
     broken.write_bytes(make_db(tmp_path / "ok.db", "v2_media_db").read_bytes()[:100])
     with pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"):
         adapters.discover_sessions("opencode", location=broken)
+    with pytest.warns(RuntimeWarning, match="Skipping opencode store during unscoped discovery"):
+        assert adapters.discover_sessions(location=broken) == []
     notes = tmp_path / "notes.json"
     notes.write_text('{"a": 1}')
     with pytest.raises(ValueError, match="not an OpenCode database or session export"):
         adapters.discover_sessions("opencode", location=notes)
+    with pytest.warns(RuntimeWarning, match="not an OpenCode database or session export"):
+        assert all(r.agent != "opencode" for r in adapters.discover_sessions(location=notes))
     export = tmp_path / "session.json"
     shutil.copy(fixture("minimal"), export)
     assert adapters.discover_sessions("opencode", location=export)

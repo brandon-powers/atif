@@ -23,6 +23,7 @@ import os
 import secrets
 import shutil
 import tempfile
+import warnings
 import zlib
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -1583,8 +1584,13 @@ def run_discover_sessions(
             fmt = info.format
             try:
                 found = _discover_from_store(adapter, explicit_locs)
-            except ValueError:
-                # An explicit file for another harness is not an error in an unscoped scan.
+            except ValueError as exc:
+                # An explicit file for another harness is not fatal in an unscoped scan.
+                warnings.warn(
+                    f"Skipping {fmt} store during unscoped discovery: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 continue
             for ref in found:
                 if ref.path is None:
