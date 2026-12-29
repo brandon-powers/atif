@@ -204,7 +204,7 @@ def _cut_json_line(line: str) -> bool:
     return False
 
 
-def _looks_like_opencode_jsonl(lines: Sequence[str]) -> bool:
+def _looks_like_opencode_jsonl(lines: Sequence[str], *, complete_last: bool) -> bool:
     """Return ``True`` if sampled JSONL lines are OpenCode records."""
     matched = False
     last = len(lines) - 1
@@ -212,8 +212,9 @@ def _looks_like_opencode_jsonl(lines: Sequence[str]) -> bool:
         stripped = line.strip()
         obj = load_json(stripped)
         if obj is None:
-            # A cut sample may end mid-object. A complete junk line is not truncation.
-            return matched and idx == last and _cut_json_line(stripped)
+            # A newline-terminated line is complete, even when its JSON never closed.
+            # Only an unterminated sample may treat that last line as a cut record.
+            return matched and idx == last and not complete_last and _cut_json_line(stripped)
         if not isinstance(obj, dict) or not _is_opencode_record(obj):
             return False
         if is_opencode_export(obj) or _is_run_json(obj):
@@ -245,7 +246,8 @@ def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = 
     lines = [ln for ln in text.split("\n") if ln.strip()]
     # A complete first line means JSONL, even when a later record is foreign.
     if lines and isinstance(load_json(lines[0].strip()), dict):
-        return _looks_like_opencode_jsonl(lines)
+        raw_text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", errors="replace")
+        return _looks_like_opencode_jsonl(lines, complete_last=raw_text.endswith(("\n", "\r")))
     # Pretty-printed exports use the truncated prefix only when the sample is cut off.
     return _is_truncated_export(text)
 

@@ -2452,9 +2452,30 @@ class StreamConsolidator:
             )
             trunk_steps: list[Step] = []
             trunk_missing_actions: list[tuple[int, str]] = []
+            # Standalone forks re-emit the copied prefix on the child. Events omit
+            # original_trajectory_*; stamp those trajectory steps through parent_event_id.
+            standalone_parent = dag.trajectory_patch.parent_trajectory_id
+            standalone_reason = dag.trajectory_patch.parent_reason
+            standalone_boundary = dag.trajectory_patch.parent_event_id
+            stamp_standalone = bool(
+                standalone_parent
+                and standalone_reason in {"fork", "continuation"}
+                and standalone_boundary
+                and any(standalone_boundary in draft.event_ids for draft in trunk_state.steps)
+            )
             for idx, step_draft in enumerate(trunk_state.steps, start=1):
-                built_step, missing_acts = _build_step(step_draft, step_id=idx)
+                orig_tid = orig_reason = None
+                if stamp_standalone and step_draft.original_trajectory_id is None:
+                    orig_tid, orig_reason = standalone_parent, standalone_reason
+                built_step, missing_acts = _build_step(
+                    step_draft,
+                    step_id=idx,
+                    original_trajectory_id=orig_tid,
+                    original_trajectory_reason=orig_reason,
+                )
                 trunk_steps.append(built_step)
+                if stamp_standalone and standalone_boundary in step_draft.event_ids:
+                    stamp_standalone = False
                 for act_id in missing_acts:
                     trunk_missing_actions.append((idx, act_id))
 

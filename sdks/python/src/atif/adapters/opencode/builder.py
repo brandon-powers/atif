@@ -163,6 +163,7 @@ class Builder:
         self.status: str | None = None
         self.error: dict[str, Any] | None = None
         self._copied = False
+        self._fork_boundary_event = ""
         self.attributed_cost = 0.0
         fork = as_mapping(info.get("fork"))
         self._fork_origin = as_str(fork.get("sessionID"))
@@ -187,6 +188,8 @@ class Builder:
         self.events.append(rec)
         if "step" in payload:
             self._window.append(event_id)
+            if self._copied:
+                self._fork_boundary_event = event_id
             metrics = as_mapping(payload["step"].get("metrics"))
             if (cost := parse_non_negative_float(metrics.get("cost_usd"))) is not None:
                 self.attributed_cost += cost
@@ -252,11 +255,6 @@ class Builder:
         """Stop treating later steps as copied fork prefix."""
         self._copied = False
 
-    def _stamp_copied(self, body: dict[str, Any]) -> None:
-        if self._copied and self._fork_origin:
-            body["original_trajectory_id"] = self._fork_origin
-            body["original_trajectory_reason"] = "fork"
-
     def set_context(self, *, model: Model = NO_MODEL, role: str = "", cwd: str = "") -> None:
         """Track the active model, agent, and working directory."""
         if model[0]:
@@ -285,7 +283,6 @@ class Builder:
         if ts:
             body["start_time"] = body["end_time"] = ts
         body.update({k: v for k, v in extra.items() if v})
-        self._stamp_copied(body)
         self.emit(prefix, ts, step=body)
 
     def extension(self, **data: Any) -> dict[str, Any]:
@@ -415,7 +412,6 @@ class Builder:
         )[OPENCODE_EXT_NAMESPACE]
         if ext:
             body["extensions"] = {OPENCODE_EXT_NAMESPACE: ext}
-        self._stamp_copied(body)
         self.emit(
             "oc-agent",
             turn.ts,
@@ -487,6 +483,9 @@ class Builder:
         patch["status"] = self.status or "completed"
         if self.error is not None:
             patch["error"] = self.error
+        if self._fork_boundary_event:
+            # Copied prefix ends here. Events omit derived original_trajectory_* fields.
+            patch["parent_event_id"] = self._fork_boundary_event
         self.emit("oc-end", self.max_ts, trajectory=patch)
         return self.events
 

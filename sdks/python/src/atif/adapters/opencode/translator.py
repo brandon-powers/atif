@@ -377,7 +377,10 @@ def _attach_unattributed_cost(b: Builder) -> None:
         "system",
         [{"type": "text", "text": "Unattributed session cost"}],
         metrics={"cost_usd": residual, "cost_source": "reported"},
-        extensions=b.extension(message_type="unattributed_cost"),
+        extensions={
+            **b.extension(message_type="unattributed_cost"),
+            "com.harborframework.v1": {"llm_call_count": 0},
+        },
     )
 
 

@@ -315,3 +315,10 @@ def test_trailing_junk_and_foreign_jsonl_are_rejected() -> None:
         assert not looks_like_opencode(corrupt)
         with pytest.raises(UnsupportedFormatError, match="corrupt record"):
             parse_opencode_stream(corrupt)
+        for unclosed in (b'{"foo":\n', b"{\n", b"[\n", b'{"info":\n'):
+            blob = raw + b"\n" + unclosed
+            assert not looks_like_opencode(blob)
+            assert adapters.detect_adapter_bytes(blob) != "opencode"
+            with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+                parse_opencode_stream(blob)
+        assert looks_like_opencode(raw[:-10])

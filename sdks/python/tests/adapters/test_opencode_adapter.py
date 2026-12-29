@@ -150,6 +150,14 @@ def test_fork_and_child_lineage(tmp_path: Path) -> None:
     assert copied and native
     assert all(s["original_trajectory_id"] == fork_src["sessionID"] for s in copied)
     assert copied[0]["source"] == "user" and native[-1]["source"] == "agent"
+    events = list(
+        adapters.iter_events_bytes(fixture("v2_fork").read_bytes(), from_format="opencode")
+    )
+    assert all(
+        "original_trajectory_id" not in (e["event"].get("step") or {})
+        and "original_trajectory_reason" not in (e["event"].get("step") or {})
+        for e in events
+    )
 
     for parent, child in (("rich_session", "v2_child"), ("v1_export", "v1_child")):
         both = [load_export(parent), load_export(child)]
@@ -193,6 +201,14 @@ def test_compaction(name: str, end: int, tmp_path: Path) -> None:
             == "unattributed_cost"
         )
         assert title["metrics"]["cost_usd"] == pytest.approx(source["info"]["cost"] - message_cost)
+        assert title["extensions"]["com.harborframework.v1"]["llm_call_count"] == 0
+        llm_steps = [
+            s
+            for s in steps
+            if s.get("extensions", {}).get("com.harborframework.v1", {}).get("llm_call_count") != 0
+            and (s["source"] == "agent" or "metrics" in s)
+        ]
+        assert traj["final_metrics"]["total_llm_calls"] == len(llm_steps)
     assert traj["agent"]["role"] == "build"
     assert traj["status"] == "completed"
 
