@@ -181,11 +181,12 @@ def _items(text: str) -> list[dict[str, Any]]:
 def _looks_like_opencode_jsonl(lines: Sequence[str]) -> bool:
     """Return ``True`` if sampled JSONL lines are OpenCode records."""
     matched = False
-    for idx, line in enumerate(lines[:16]):
+    last = len(lines) - 1
+    for idx, line in enumerate(lines):
         obj = load_json(line.strip())
         if obj is None:
             # Detection sampling can cut the final NDJSON line.
-            return matched and idx == len(lines) - 1
+            return matched and idx == last
         if not isinstance(obj, dict) or not _is_opencode_record(obj):
             return False
         if is_opencode_export(obj) or _is_run_json(obj):

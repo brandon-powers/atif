@@ -472,6 +472,7 @@ def test_run_json_matches_export(export: str, run: str, tmp_path: Path) -> None:
     _, from_export = convert(export, tmp_path)
     run_traj, from_run = convert(run, tmp_path)
     assert shape(from_run) == shape(from_export)
+    assert all(step["source"] == "agent" for step in from_run)
     assert run_traj["status"] == "completed"
 
 

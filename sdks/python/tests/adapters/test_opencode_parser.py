@@ -194,13 +194,13 @@ def test_unicode_line_separator_does_not_change_other_adapters(
             obj = json.loads(line)
             target = obj.get("message") if agent == "claude-code" else obj.get("payload")
             if isinstance(target, dict) and isinstance(target.get(field), str):
-                target[field] = "a\u2028" + target[field]
+                target[field] = "\u2028" + target[field]
                 line = json.dumps(obj, ensure_ascii=False)
                 injected = True
             elif isinstance(target, dict) and isinstance(target.get("content"), list):
                 item = target["content"][0]
                 if isinstance(item, dict) and isinstance(item.get(field), str):
-                    item[field] = "a\u2028" + item[field]
+                    item[field] = "\u2028" + item[field]
                     line = json.dumps(obj, ensure_ascii=False)
                     injected = True
         lines.append(line)
@@ -213,7 +213,10 @@ def test_unicode_line_separator_does_not_change_other_adapters(
     injected_events = list(adapters.iter_events_bytes(raw.encode(), from_format=agent))
     assert original_events
     assert injected_events
-    assert "\u2028" in json.dumps(injected_events, ensure_ascii=False)
+    dumped = json.dumps(injected_events, ensure_ascii=False)
+    assert "\u2028" in dumped
+    restored = json.loads(dumped.replace("\u2028", ""))
+    assert restored == original_events
 
 
 def _stream(blob: bytes) -> Any:
@@ -292,3 +295,12 @@ def test_trailing_junk_and_foreign_jsonl_are_rejected() -> None:
         parse_opencode_stream(pretty)
     with pytest.raises(UnsupportedFormatError):
         list(adapters.iter_events_bytes(pretty, from_format="opencode"))
+
+    # Real run logs already exceed the old 16-line detection window.
+    run = fixture("run_json").read_bytes().rstrip()
+    assert run.count(b"\n") + 1 > 16
+    late_foreign = run + b"\n" + foreign + b"\n"
+    assert not looks_like_opencode(late_foreign)
+    assert adapters.detect_adapter_bytes(late_foreign) != "opencode"
+    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
+        parse_opencode_stream(late_foreign)

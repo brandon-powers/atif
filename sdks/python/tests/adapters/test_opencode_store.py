@@ -418,6 +418,18 @@ def test_db_fork_and_share_fields(tmp_path: Path) -> None:
     assert traj["parent_trajectory_id"] == "ses_src"
     assert traj["parent_reason"] == "fork"
     assert all(step.get("original_trajectory_reason") != "fork" for step in steps)
+    copied = make_db(
+        tmp_path / "copied.db",
+        "v2_media_db",
+        """UPDATE session_v2 SET fork_session_id = 'ses_src',
+           fork_boundary = '{"type":"through","messageID":"msg_x"}',
+           time_created = time_created + 100000""",
+    )
+    ((copied_traj, copied_steps),) = _load(copied, tmp_path).values()
+    assert copied_traj["parent_trajectory_id"] == "ses_src"
+    assert copied_steps
+    assert all(step.get("original_trajectory_id") == "ses_src" for step in copied_steps)
+    assert all(step.get("original_trajectory_reason") == "fork" for step in copied_steps)
     shared = make_db(tmp_path / "s.db", "v1_rich_db", "UPDATE session SET share_url = 'https://s'")
     trajs = [t for t, _ in _load(shared, tmp_path).values()]
     assert trajs[0]["extensions"]["ai.opencode"]["share_url"] == "https://s"
