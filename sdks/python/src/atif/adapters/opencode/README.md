@@ -18,22 +18,22 @@ Built-in ATIF v2.0 adapter for OpenCode (`opencode`, capabilities `import` and `
 | Session export | `{info, messages}`. V1 messages have `parts` ([1.19.6 `export.ts`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/export.ts): `opencode export`). V2 uses typed messages ([CLI: `opencode session export`](https://opencode.ai/docs/cli/commands)). | `atif convert FILE`. Store only at an explicit `--in`. |
 | SQLite | From [1.2.0](https://github.com/anomalyco/opencode/releases/tag/v1.2.0). Default file [`~/.local/share/opencode/opencode.db`](https://opencode.ai/docs/troubleshooting/); override with `OPENCODE_DB` or print the path with [`opencode debug paths db`](https://opencode.ai/docs/cli/). 1.x tables: `session` / `message` / `part`. 2.0 schema: [`session_v2` / `session_message` / `session_part`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/sql.ts). | `atif sync --from opencode --in <db>`, or `--session` / `--latest` / `sessions` on the default store. `atif convert` of a `.db` is refused. |
 | Run log | NDJSON from [`opencode run --format json`](https://opencode.ai/docs/cli/commands). | Same as session exports. |
-| Pre-1.2 JSON folders | [`storage/session`, `storage/message`, `storage/part`](https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/storage/storage.ts) under the data dir. | Default store, `atif sync --in` on the data dir or `storage/`, or `atif convert` of `storage/session/<project>/<session>.json` still in that tree. A lone session-info JSON is rejected. |
+| Pre-1.2 JSON folders | From [0.6.0](https://github.com/anomalyco/opencode/releases/tag/v0.6.0) through before 1.2: [`storage/session`, `storage/message`, `storage/part`](https://github.com/anomalyco/opencode/blob/v0.6.0/packages/opencode/src/storage/storage.ts) under the data dir. | Default store, `atif sync --in` on the data dir or `storage/`, or `atif convert` of `storage/session/<project>/<session>.json` still in that tree. A lone session-info JSON is rejected. |
 
 Default store lookup ([`store.py`](store.py)): `$XDG_DATA_HOME/opencode` when that value is absolute, else `~/.local/share/opencode`. `$OPENCODE_DB` overrides the DB path (`:memory:` is ignored). Default discovery reads SQLite and leftover `storage/` trees, and skips export files in that directory. If a folder session id is already in a discovered DB, the folder copy is dropped.
 
-The older `project/<slug>/storage/session/{info,message,part}` layout is unsupported ([v1.1.65 migration 1](https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/storage/storage.ts)).
+Below 0.6.0 is the unsupported `project/<slug>/storage/session/{info,message,part}` layout. [v0.5.29](https://github.com/anomalyco/opencode/blob/v0.5.29/packages/opencode/src/session/index.ts) still wrote slug folders. [v0.6.0](https://github.com/anomalyco/opencode/releases/tag/v0.6.0) is the first release with side-by-side [`storage/session`, `storage/message`, and `storage/part`](https://github.com/anomalyco/opencode/blob/v0.6.0/packages/opencode/src/storage/storage.ts) folders.
 
 ## Compatibility
 
-| Input | pre-1.2 | 1.2–1.x | 2.0 | later 2.x |
+| Input | below 0.6.0 | 0.6.0 through before 1.2 | 1.2 through before 2.0 | 2.0 onward |
 | :--- | :--- | :--- | :--- | :--- |
-| JSON-folder `storage/session`, `storage/message`, `storage/part` | supported | leftover trees; DB wins on the same session id | same | same |
-| SQLite `opencode.db` | no database | `session` / `message` / `part` | `session_v2` / `session_message` / `session_part`, leftover V1 rows | supported |
-| Session export JSON | V1 `{info, messages}` | V1 | V2 typed messages | V2 |
-| `run --format json` logs | supported | supported | supported | supported |
-| Stream convert of a raw `.db` | no | use `atif sync` | use `atif sync` | use `atif sync` |
-| Older `project/<slug>/storage/session/{info,message,part}` | unsupported | unsupported | unsupported | unsupported |
+| JSON-folder `storage/session`, `storage/message`, `storage/part` | not this layout | supported | leftover trees; DB wins on the same session id | same |
+| SQLite `opencode.db` | no database | no database | SQLite `session` / `message` / `part` | SQLite with the 2.0 schema (`session_v2` / `session_message` / `session_part`) |
+| Session export JSON | no `export` command | V1 `{info, messages}` | V1 | V2 typed messages |
+| `run --format json` logs | no `--format json` | supported | supported | supported |
+| Stream convert of a raw `.db` | no | no | use `atif sync` | use `atif sync` |
+| `project/<slug>/storage/session/{info,message,part}` | unsupported | unsupported | unsupported | unsupported |
 
 Checked-in captures: OpenCode 1.2.0, 1.19.6, 2.0.0, and 2.6.7 ([`PROVENANCE.txt`](../../../../tests/adapters/fixtures/opencode/PROVENANCE.txt)). V1 exports and V1 store rows copy CLI version onto `agent.version`. V2 exports omit `info.version`; pass `--agent-version` to fill it. V2 store rows copy `session_v2.version`. Run logs carry no CLI version.
 
@@ -69,7 +69,7 @@ atif convert run.jsonl --from opencode -o run.atif.jsonl
 atif sync --from opencode --in ./exports --out ./atif-out
 ```
 
-Pre-1.2 folders:
+JSON folders from 0.6.0 through before 1.2:
 
 ```bash
 atif sync --from opencode --in ~/.local/share/opencode --out ./atif-out
