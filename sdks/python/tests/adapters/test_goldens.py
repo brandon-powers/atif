@@ -34,6 +34,7 @@ def _discover_golden_pairs() -> list[tuple[str, Path, Path]]:
     pairs: list[tuple[str, Path, Path]] = []
     goldens = [
         *FIXTURES.glob("*/*.expected.atif.jsonl"),
+        # OpenCode keeps extra real captures under fixtures/opencode/captures/.
         *FIXTURES.glob("*/*/*.expected.atif.jsonl"),
     ]
     for golden in sorted(goldens):
