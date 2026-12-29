@@ -274,10 +274,6 @@ class StoreSession(Protocol):
         ...
 
 
-class StoreOpenError(ValueError):
-    """Raised when an explicit store location cannot be opened by this harness."""
-
-
 @runtime_checkable
 class SessionStore(Adapter, Protocol):
     """Capability protocol for multi-session harness stores with explicit lifecycle management."""

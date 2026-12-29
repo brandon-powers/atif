@@ -17,13 +17,13 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from atif.adapters._common._helpers import fallback_id, format_iso, parse_iso_time
-from atif.adapters._common.normalize import parse_non_negative_float
 
 from .actions import SHELL_TOOLS
 from .builder import AGENT_NAME, NO_MODEL, OPENCODE_EXT_NAMESPACE, Builder, Turn, location_dir
@@ -43,6 +43,7 @@ from .norm import (
     nn_int,
     normalize_error_info,
     outcome_status,
+    root_session_id,
 )
 from .parser import OpenCodeSessionPayload, parse_opencode_stream
 
@@ -95,10 +96,6 @@ def _metrics(
 def _v2_retries(attempt: Any) -> int:
     # V2 numbers the first retry as attempt 2.
     return max(0, (nn_int(attempt) or 0) - 1)
-
-
-def _media(items: Any) -> list[dict[str, Any]]:
-    return [part for item in as_maps(items) if (part := file_part(item))]
 
 
 def _seed_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
@@ -289,6 +286,7 @@ def _settle(b: Builder, outcome: Any, error: dict[str, Any] | None = None) -> No
 
 def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
     _seed_v2(b, messages)
+    b.set_fork_messages(as_str(m.get("id")) for m in messages)
     last_activity = ""
     idle_seen = False
     for msg in messages:
@@ -311,7 +309,7 @@ def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
                 b.set_status("running")
                 content: list[dict[str, Any]] = []
                 append_text(content, _text(msg.get("text")))
-                content += _media(msg.get("files"))
+                content += [part for item in as_maps(msg.get("files")) if (part := file_part(item))]
                 b.step("oc-user", ts, "user", content or [{"type": "text", "text": ""}])
                 for skill in as_maps(msg.get("skills")):
                     if body := _text(skill.get("text")):
@@ -350,31 +348,6 @@ def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
             b.set_status("running")
         else:
             _settle(b, info.get("outcome"))
-    _attach_unattributed_cost(b)
-
-
-def _attach_unattributed_cost(b: Builder) -> None:
-    """Record session cost that OpenCode never attached to a message, such as title generation."""
-    session_cost = parse_non_negative_float(b.info.get("cost"))
-    if session_cost is None:
-        return
-    residual = round(session_cost - b.attributed_cost, 10)
-    if residual <= 1e-9:
-        return
-    ts = b.max_ts
-    b.header(ts)
-    b.mark_native()
-    b.step(
-        "oc-session-cost",
-        ts,
-        "system",
-        [{"type": "text", "text": "Unattributed session cost"}],
-        metrics={"cost_usd": residual, "cost_source": "reported"},
-        extensions={
-            **b.extension(message_type="unattributed_cost"),
-            "com.harborframework.v1": {"llm_call_count": 0},
-        },
-    )
 
 
 def _v1_model(info: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -411,6 +384,7 @@ def _v1_user(b: Builder, parts: Sequence[Mapping[str, Any]], ts: str) -> None:
 
 def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
     rows = [(as_mapping(m.get("info")), as_maps(m.get("parts"))) for m in messages]
+    b.set_fork_messages(as_str(info.get("id")) for info, _ in rows)
     parents = {as_str(info.get("id")): parts for info, parts in rows if info.get("role") == "user"}
     first = next((info for info, _ in rows if _v1_model(info)[0]), {})
     first_cwd = next(
@@ -516,7 +490,6 @@ def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
         role=as_str(b.info.get("agent")),
         cwd=as_str(b.info.get("directory")),
     )
-    _attach_unattributed_cost(b)
 
 
 def _is_v1_shell(parts: Sequence[Mapping[str, Any]]) -> bool:
@@ -559,9 +532,15 @@ class _RunMessage:
         kind = as_str(part.get("type"))
         prefix = f"prt_{self.id.removeprefix('msg_')}_{kind}-"
         ordinal = key.removeprefix(prefix)
-        if key.startswith(prefix) and ordinal.isdigit() and len(ordinal) < 9:
+        if (
+            kind == "text"
+            and key.startswith(prefix)
+            and ordinal.isascii()
+            and ordinal.isdigit()
+            and len(ordinal) < 9
+        ):
             # V2 reconciliation appends the unprinted rest of an earlier text part.
-            same = [p for p in self.parts.values() if p.get("type") == kind]
+            same = [p for p in self.parts.values() if p.get("type") == "text"]
             if int(ordinal) < len(same):
                 prev = same[int(ordinal)]
                 prev["text"] = _text(prev.get("text")) + _text(part.get("text"))
@@ -633,6 +612,8 @@ def _translate_run(b: Builder, events: Sequence[Mapping[str, Any]]) -> None:
         msg.end = later_time(msg.end, ts)
         if kind == "step_start":
             msg.starts += 1
+            if ts and (not msg.start or later_time(ts, msg.start) == msg.start):
+                msg.start = ts
             if v1_run and not msg.start_id and (pid := as_str(part.get("id"))):
                 msg.start_id = pid
         elif kind == "step_finish":
@@ -689,10 +670,6 @@ def _emit_run_message(b: Builder, msg: _RunMessage) -> None:
         b.set_status("running")
 
 
-def _root_id(info: Mapping[str, Any]) -> str:
-    return as_str(info.get("parentID")) or as_str(info.get("id"))
-
-
 def translate_opencode_session_to_atif_events(
     payload: OpenCodeSessionPayload,
     *,
@@ -704,7 +681,8 @@ def translate_opencode_session_to_atif_events(
     sid = (
         session_id.strip()
         or payload.root_id
-        or _root_id(payload.info)
+        or as_str(payload.info.get("parentID"))
+        or raw_id
         or fallback_id(
             "opencode",
             {"info": payload.info, "messages": payload.messages[:4], "events": payload.events[:4]},
@@ -738,15 +716,6 @@ def child_action_ids(events: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     return found
 
 
-def _payload_root(payload: OpenCodeSessionPayload, parents: Mapping[str, str]) -> str:
-    root = as_str(payload.info.get("id"))
-    seen = {root}
-    while (up := parents.get(root)) and up not in seen:
-        root = up
-        seen.add(root)
-    return root
-
-
 def _link_parent_action(
     events: list[dict[str, Any]], actions: Mapping[tuple[str, str], str]
 ) -> list[dict[str, Any]]:
@@ -778,35 +747,33 @@ def iter_translate_opencode_payloads(
         return
 
     parents: dict[str, str] = {}
-    seen_ids: set[str] = set()
     translated_ids: set[str] = set()
     actions: dict[tuple[str, str], str] = {}
-    queued: list[tuple[OpenCodeSessionPayload, list[dict[str, Any]] | None]] = []
+    queued: deque[tuple[OpenCodeSessionPayload, list[dict[str, Any]] | None]] = deque()
 
     def remember(payload: OpenCodeSessionPayload) -> None:
         pid = as_str(payload.info.get("id"))
-        parents[pid] = as_str(payload.info.get("parentID"))
-        seen_ids.add(pid)
+        parents.setdefault(pid, as_str(payload.info.get("parentID")))
         queued.append((payload, None))
 
-    def chain_ready(payload: OpenCodeSessionPayload, *, eof: bool) -> bool:
+    def chain_ready(payload: OpenCodeSessionPayload) -> bool:
         current = as_str(payload.info.get("id"))
         walked = {current}
         while parent := parents.get(current):
-            if parent not in seen_ids and not eof:
-                return False
             if parent not in parents:
-                return True
+                return False
             if parent in walked:
                 return True
             walked.add(parent)
             current = parent
         declared = as_str(payload.info.get("parentID"))
-        return eof or not declared or declared in seen_ids
+        return not declared or declared in parents
 
     def translate_one(payload: OpenCodeSessionPayload) -> list[dict[str, Any]]:
-        payload.root_id = _payload_root(payload, parents)
-        events = translate_opencode_session_to_atif_events(payload)
+        payload.root_id = root_session_id(
+            as_str(payload.info.get("id")), lambda sid: parents.get(sid, "")
+        )
+        events = translate_opencode_session_to_atif_events(payload, session_id=session_id)
         translated_ids.add(as_str(payload.info.get("id")))
         if events:
             tid = events[0]["trajectory_id"]
@@ -819,15 +786,13 @@ def iter_translate_opencode_payloads(
             progressed = False
             for index, (payload, events) in enumerate(queued):
                 parent = as_str(payload.info.get("parentID"))
-                if (
-                    events is None
-                    and chain_ready(payload, eof=eof)
-                    and (eof or not parent or parent in translated_ids or parent not in seen_ids)
+                if events is None and (
+                    eof or (chain_ready(payload) and (not parent or parent in translated_ids))
                 ):
                     queued[index] = (payload, translate_one(payload))
                     progressed = True
         while queued and queued[0][1] is not None:
-            _, events = queued.pop(0)
+            _, events = queued.popleft()
             yield from _link_parent_action(events or [], actions)
 
     remember(first)

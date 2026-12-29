@@ -13,24 +13,7 @@
 # limitations under the License.
 
 
-"""Behavior of the OpenCode adapter on captured sessions.
-
-Fixture stems, origins, and named coverage are listed in
-``fixtures/opencode/PROVENANCE.txt``. ``captures/v1_error.jsonl`` is covered by
-the parser, convert, and golden sweeps only.
-
-Several tests edit a captured session to cover a shape the real run did not
-produce: ``test_v2_compaction_variants``, ``test_v1_user_initiated_shell_and_subtask``,
-``test_v1_retry_and_error_after_finish``, ``test_v1_background_task_result``,
-``test_running_v2_session_ignores_stale_outcome``, ``test_interrupted_v2_session_keeps_error``,
-``test_v2_location_variant_and_reasoning``, ``test_v2_shell_message_and_skill``,
-``test_run_json_retry_and_ordering``, ``test_run_json_fresh_retry_and_partial_text``,
-``test_v1_run_json_error_before_cleanup_and_synthetic``, ``test_run_json_standalone_error``,
-``test_model_patch_without_provider_keeps_previous_model``, ``test_duplicate_call_ids_are_scoped``,
-``test_v2_switch_markers_and_provider_tools``, ``test_v1_compaction_outcomes_and_retry_part``,
-and ``test_run_json_background_wait_and_late_error``. Those edited inputs are also
-marked in the test body by the fields they change.
-"""
+"""Behavior of the OpenCode adapter (see ``fixtures/opencode/PROVENANCE.txt``)."""
 
 from __future__ import annotations
 
@@ -156,6 +139,7 @@ def test_fork_and_child_lineage(tmp_path: Path) -> None:
     fork_src = load_export("v2_fork")["info"]["fork"]
     fork, steps = convert("v2_fork", tmp_path)
     assert (fork["parent_trajectory_id"], fork["parent_reason"]) == (fork_src["sessionID"], "fork")
+    assert "parent_event_id" not in fork
     assert fork["extensions"]["ai.opencode"]["fork_boundary"] == fork_src["boundary"]
     copied = [s for s in steps if s.get("original_trajectory_reason") == "fork"]
     native = [s for s in steps if "original_trajectory_id" not in s]
@@ -165,15 +149,16 @@ def test_fork_and_child_lineage(tmp_path: Path) -> None:
     events = list(
         adapters.iter_events_bytes(fixture("v2_fork").read_bytes(), from_format="opencode")
     )
-    assert all(
-        "original_trajectory_id" not in (e["event"].get("step") or {})
-        and "original_trajectory_reason" not in (e["event"].get("step") or {})
-        for e in events
+    fork_steps = [e["event"]["step"] for e in events if "step" in e["event"]]
+    assert any(
+        s.get("original_trajectory_id") == fork_src["sessionID"]
+        and s.get("original_trajectory_reason") == "fork"
+        for s in fork_steps
     )
+    assert any("original_trajectory_id" not in s for s in fork_steps)
 
     for parent, child in (("rich_session", "v2_child"), ("v1_export", "v1_child")):
-        both = [load_export(parent), load_export(child)]
-        both = json.dumps(both).encode()
+        both = json.dumps([load_export(parent), load_export(child)]).encode()
         records = validate(list(adapters.iter_events_bytes(both, from_format="opencode")), tmp_path)
         trajs = {r["trajectory_id"]: r for r in records if r["type"] == "trajectory"}
         child_id = load_export(child)["info"]["id"]
@@ -206,66 +191,64 @@ def test_compaction(name: str, end: int, tmp_path: Path) -> None:
     if name == "v2_0_compaction":
         source = load_export(name)
         message_cost = sum(m.get("cost") or 0 for m in source["messages"])
-        title = next(
-            s
-            for s in steps
-            if s.get("extensions", {}).get("ai.opencode", {}).get("message_type")
-            == "unattributed_cost"
+        assert traj["extensions"]["ai.opencode"]["unattributed_cost_usd"] == pytest.approx(
+            source["info"]["cost"] - message_cost
         )
-        assert title["metrics"]["cost_usd"] == pytest.approx(source["info"]["cost"] - message_cost)
-        assert title["extensions"]["com.harborframework.v1"]["llm_call_count"] == 0
-        llm_steps = [
-            s
-            for s in steps
-            if s.get("extensions", {}).get("com.harborframework.v1", {}).get("llm_call_count") != 0
-            and (s["source"] == "agent" or "metrics" in s)
-        ]
-        assert traj["final_metrics"]["total_llm_calls"] == len(llm_steps)
+        assert all("oc-session-cost" not in eid for s in steps for eid in s.get("event_ids", []))
+        assert all("com.harborframework.v1" not in (s.get("extensions") or {}) for s in steps)
+        assert traj["final_metrics"]["total_llm_calls"] == sum(
+            s["source"] == "agent" or "metrics" in s for s in steps
+        )
     assert traj["agent"]["role"] == "build"
     assert traj["status"] == "completed"
 
 
-def test_v2_compaction_variants(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("truncate", "error", "want_stop", "want_status", "want_msg"),
+    [
+        (False, {"type": "aborted", "message": "Interrupted"}, "cancelled", None, None),
+        (
+            True,
+            {"type": "aborted", "message": "Interrupted"},
+            "cancelled",
+            "cancelled",
+            "Interrupted",
+        ),
+        (True, None, "errored", "failed", "Compaction failed"),
+    ],
+)
+def test_v2_compaction_variants(
+    truncate: bool,
+    error: dict[str, Any] | None,
+    want_stop: str,
+    want_status: str | None,
+    want_msg: str | None,
+    tmp_path: Path,
+) -> None:
     data = load_export("compaction")
     msgs = data["messages"]
-    comp = next(m for m in msgs if m["type"] == "compaction")
-    comp["metadata"] = {"keepID": msgs[2]["id"]}
-    _, steps = convert(data, tmp_path)
-    assert steps[3]["compaction"]["step_id_end"] == 2
-
-    comp.update(status="failed", error={"type": "aborted", "message": "Interrupted"})
-    del comp["summary"]
-    _, steps = convert(data, tmp_path)
-    assert steps[3]["stop_reason"] == "cancelled"
-    assert "boundary" not in steps[3]["compaction"]
-
-    data = load_export("compaction")
-    index = next(i for i, m in enumerate(data["messages"]) if m["type"] == "compaction")
-    data["messages"] = data["messages"][: index + 1]
-    data["messages"][-1].update(
-        status="failed", error={"type": "aborted", "message": "Interrupted"}
-    )
-    data["messages"][-1].pop("summary", None)
-    data["info"].pop("outcome", None)
-    data["info"]["time"].pop("idle", None)
-    data["info"]["time"].pop("busy", None)
+    index = next(i for i, m in enumerate(msgs) if m["type"] == "compaction")
+    if not truncate:
+        msgs[index]["metadata"] = {"keepID": msgs[2]["id"]}
+        assert convert(data, tmp_path)[1][3]["compaction"]["step_id_end"] == 2
+    else:
+        data["messages"] = msgs[: index + 1]
+        data["info"].pop("outcome", None)
+        data["info"]["time"].pop("idle", None)
+        data["info"]["time"].pop("busy", None)
+    comp = data["messages"][index]
+    comp["status"] = "failed"
+    comp.pop("summary", None)
+    if error is None:
+        comp.pop("error", None)
+    else:
+        comp["error"] = error
     traj, steps = convert(data, tmp_path)
-    assert steps[-1]["stop_reason"] == "cancelled"
-    assert (traj["status"], traj["error"]["message"]) == ("cancelled", "Interrupted")
-
-    data = load_export("compaction")
-    index = next(i for i, m in enumerate(data["messages"]) if m["type"] == "compaction")
-    data["messages"] = data["messages"][: index + 1]
-    data["messages"][-1].update(status="failed")
-    data["messages"][-1].pop("summary", None)
-    data["messages"][-1].pop("error", None)
-    data["info"].pop("outcome", None)
-    data["info"]["time"].pop("idle", None)
-    data["info"]["time"].pop("busy", None)
-    traj, steps = convert(data, tmp_path)
-    assert steps[-1]["stop_reason"] == "errored"
-    assert steps[-1]["error"] == {"message": "Compaction failed"}
-    assert (traj["status"], traj["error"]["message"]) == ("failed", "Compaction failed")
+    target = steps[-1] if truncate else steps[3]
+    assert target["stop_reason"] == want_stop
+    assert "boundary" not in target["compaction"]
+    if want_status is not None:
+        assert (traj["status"], traj["error"]["message"]) == (want_status, want_msg)
 
 
 def test_v1_rich_session(tmp_path: Path) -> None:
@@ -504,27 +487,8 @@ def test_run_json_matches_export(export: str, run: str, tmp_path: Path) -> None:
     assert run_traj["status"] == "completed"
 
 
-def test_run_json_retry_and_ordering(tmp_path: Path) -> None:
-    events = load_run("v2_model_switch_run")
-    retry = {
-        "type": "retry",
-        "timestamp": events[0]["timestamp"],
-        "sessionID": events[0]["sessionID"],
-        "messageID": events[0]["part"]["messageID"],
-        "attempt": 2,
-        "error": {"type": "provider.rate-limit", "message": "Rate limit exceeded", "status": 429},
-    }
-    _, steps = convert([events[0], retry, *events[1:]], tmp_path)
-    assert steps[0]["metrics"]["retry_count"] == 1
-
-    events = load_run("v2_denied_run")
-    # Finish events and tools may arrive after the next step has begun.
-    late = [e for e in events if e["type"] == "tool_use"][0]
-    reordered = [e for e in events if e is not late] + [late]
-    assert convert(reordered, tmp_path)[1] == convert(events, tmp_path)[1]
-
-
-def test_run_json_fresh_retry_and_partial_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fresh", [False, True])
+def test_run_json_retry_and_ordering(fresh: bool, tmp_path: Path) -> None:
     events = load_run("v2_model_switch_run")
     start = events[0]
     retry = {
@@ -535,20 +499,31 @@ def test_run_json_fresh_retry_and_partial_text(tmp_path: Path) -> None:
         "attempt": 2,
         "error": {"type": "provider.rate-limit", "message": "Rate limit exceeded", "status": 429},
     }
-    pre = {**start, "part": {**start["part"], "messageID": "msg_pre"}}
-    failed_retry = {**retry, "messageID": "msg_pre"}
-    text = next(e for e in events if e["type"] == "text")
-    mid = text["part"]["messageID"]
-    rest = {
-        **text,
-        "part": {**text["part"], "id": f"prt_{mid.removeprefix('msg_')}_text-0", "text": " More."},
-    }
-    finish = next(e for e in events if e["type"] == "step_finish")
-    stream = [pre, failed_retry, start, text, finish, rest]
-    _, steps = convert(stream, tmp_path)
-    assert len(steps) == 1
-    assert steps[0]["metrics"]["retry_count"] == 1
-    assert texts(steps[0]) == text["part"]["text"] + " More."
+    if not fresh:
+        _, steps = convert([start, retry, *events[1:]], tmp_path)
+        assert steps[0]["metrics"]["retry_count"] == 1
+        denied = load_run("v2_denied_run")
+        late = next(e for e in denied if e["type"] == "tool_use")
+        reordered = [e for e in denied if e is not late] + [late]
+        assert convert(reordered, tmp_path)[1] == convert(denied, tmp_path)[1]
+    else:
+        pre = {**start, "part": {**start["part"], "messageID": "msg_pre"}}
+        failed_retry = {**retry, "messageID": "msg_pre"}
+        text = next(e for e in events if e["type"] == "text")
+        mid = text["part"]["messageID"]
+        rest = {
+            **text,
+            "part": {
+                **text["part"],
+                "id": f"prt_{mid.removeprefix('msg_')}_text-0",
+                "text": " More.",
+            },
+        }
+        finish = next(e for e in events if e["type"] == "step_finish")
+        _, steps = convert([pre, failed_retry, start, text, finish, rest], tmp_path)
+        assert len(steps) == 1
+        assert steps[0]["metrics"]["retry_count"] == 1
+        assert texts(steps[0]) == text["part"]["text"] + " More."
 
 
 def test_v1_run_json_error_before_cleanup_and_synthetic(tmp_path: Path) -> None:
@@ -668,19 +643,16 @@ def test_captured_agent_switch(name: str, tmp_path: Path) -> None:
     assert agent_steps[-1]["extensions"]["ai.opencode"]["agent"] == "build"
 
 
-def test_captured_location_switch(tmp_path: Path) -> None:
-    traj, steps = convert("v2_location", tmp_path)
-    moved = load_export("v2_location")["info"]["location"]["directory"]
-    assert traj["environments"][0]["cwd"] == moved
-    assert any(s["source"] == "system" and "environment" in texts(s).lower() for s in steps)
-
-
-def test_captured_macos_location_switch(tmp_path: Path) -> None:
-    traj, steps = convert("mac_v2_location", tmp_path)
-    moved = load_export("mac_v2_location")["info"]["location"]["directory"]
+@pytest.mark.parametrize(
+    ("name", "platform"), [("v2_location", None), ("mac_v2_location", "darwin")]
+)
+def test_captured_location_switch(name: str, platform: str | None, tmp_path: Path) -> None:
+    traj, steps = convert(name, tmp_path)
+    moved = load_export(name)["info"]["location"]["directory"]
     assert traj["environments"][0]["cwd"] == moved
     env = next(s for s in steps if s["source"] == "system" and "environment" in texts(s).lower())
-    assert "Platform: darwin" in texts(env)
+    if platform is not None:
+        assert f"Platform: {platform}" in texts(env)
 
 
 def test_v2_mcp_call_through_execute_is_preserved(tmp_path: Path) -> None:
@@ -772,3 +744,120 @@ def test_seeded_fuzz_determinism_and_invariants(tmp_path: Path) -> None:
                 s_dt, e_dt = parse_iso_time(start), parse_iso_time(end)
                 assert s_dt is not None and e_dt is not None and s_dt <= e_dt
     assert translated >= 40
+
+
+def test_consolidation_shared_event_ids_keep_native_fork_steps(tmp_path: Path) -> None:
+    ts = "2026-12-29T00:00:00Z"
+
+    def _ev(tid: str, eid: str, **payload: Any) -> dict[str, Any]:
+        return {
+            "type": "event",
+            "session_id": "ses_p",
+            "trajectory_id": tid,
+            "event": {"event_id": eid, "timestamp": ts, **payload},
+        }
+
+    events = [
+        _ev("ses_p", "ev-1", trajectory={"agent": {"name": "opencode"}}),
+        _ev("ses_p", "ev-2", step={"source": "user", "content": [{"type": "text", "text": "p"}]}),
+        _ev("ses_p", "ev-end", trajectory={"status": "completed"}),
+        _ev(
+            "ses_c",
+            "ev-0",
+            trajectory={
+                "agent": {"name": "opencode"},
+                "parent_trajectory_id": "ses_p",
+                "parent_reason": "fork",
+            },
+        ),
+        _ev(
+            "ses_c",
+            "ev-1",
+            step={
+                "source": "user",
+                "content": [{"type": "text", "text": "c1"}],
+                "original_trajectory_id": "ses_p",
+                "original_trajectory_reason": "fork",
+            },
+        ),
+        _ev("ses_c", "ev-2", step={"source": "agent", "content": [{"type": "text", "text": "c2"}]}),
+        _ev("ses_c", "ev-end", trajectory={"status": "completed"}),
+    ]
+    records = validate(events, tmp_path)
+    child_steps = [
+        r["step"] for r in records if r["type"] == "step" and r["trajectory_id"] == "ses_c"
+    ]
+    assert child_steps[0].get("original_trajectory_id") == "ses_p"
+    assert "original_trajectory_id" not in child_steps[1]
+
+
+def test_fork_boundary_and_unattributed_cost_exclude_copied_prefix(tmp_path: Path) -> None:
+    data = load_export("v2_fork")
+    data["info"]["fork"]["boundary"] = {"type": "through", "messageID": data["messages"][0]["id"]}
+    data["messages"][0]["cost"] = 0.05
+    t_last = max(m["time"].get("completed", m["time"]["created"]) for m in data["messages"])
+    data["messages"].append(
+        {
+            "id": "msg_native_2",
+            "type": "assistant",
+            "model": {"id": "m", "providerID": "p"},
+            "content": [{"type": "text", "text": "native"}],
+            "cost": 0.02,
+            "time": {"created": t_last + 10, "completed": t_last + 20},
+        }
+    )
+    data["info"]["cost"] = 0.10
+    traj, steps = convert(data, tmp_path)
+    assert steps[0].get("original_trajectory_reason") == "fork"
+    native = next(s for s in steps if "native" in texts(s))
+    assert "original_trajectory_id" not in native
+    assert traj["extensions"]["ai.opencode"]["unattributed_cost_usd"] == pytest.approx(0.08)
+
+
+def test_run_message_ignores_non_text_and_unicode_digit_and_pulls_start_earlier(
+    tmp_path: Path,
+) -> None:
+    base = load_run("v2_model_switch_run")
+    start = base[0]
+    text = next(e for e in base if e["type"] == "text")
+    finish = next(e for e in base if e["type"] == "step_finish")
+    mid = text["part"]["messageID"]
+    stem = mid.removeprefix("msg_")
+    sup = {
+        **text,
+        "timestamp": text["timestamp"] + 1,
+        "part": {**text["part"], "id": f"prt_{stem}_text-\u00b2", "text": " sup"},
+    }
+    r1 = {
+        **text,
+        "type": "reasoning",
+        "timestamp": text["timestamp"] + 2,
+        "part": {"id": f"prt_{stem}_r1", "type": "reasoning", "text": "r1", "messageID": mid},
+    }
+    r2 = {
+        **text,
+        "type": "reasoning",
+        "timestamp": text["timestamp"] + 3,
+        "part": {
+            "id": f"prt_{stem}_reasoning-0",
+            "type": "reasoning",
+            "text": "r2",
+            "messageID": mid,
+        },
+    }
+    # Put step_start AFTER text so its earlier timestamp must pull msg.start back.
+    late_start = {**start, "timestamp": text["timestamp"] - 500}
+    _, steps = convert([text, sup, r1, r2, late_start, finish], tmp_path)
+    assert len(steps) == 1
+    assert "sup" in texts(steps[0])
+    reasoning = [c["reasoning"]["text"] for c in steps[0]["content"] if "reasoning" in c]
+    assert reasoning == ["r1\nr2"]
+    assert parse_iso_time(steps[0]["start_time"]) == parse_iso_time(late_start["timestamp"])
+
+
+def test_multi_payload_forwards_session_id_option() -> None:
+    raw = fixture("rich_session").read_bytes().rstrip() + b"\n" + fixture("v2_child").read_bytes()
+    opts = adapters.ConvertOptions(session_id="override-sid")
+    events = list(adapters.get_adapter("opencode").iter_events(io.BytesIO(raw), options=opts))
+    assert events
+    assert {e["session_id"] for e in events} == {"override-sid"}

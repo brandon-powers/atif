@@ -23,7 +23,6 @@ import os
 import secrets
 import shutil
 import tempfile
-import warnings
 import zlib
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -54,7 +53,6 @@ from atif.adapters.protocol import (
     SessionRef,
     SessionStore,
     SimpleSessionStore,
-    StoreOpenError,
     StoreSession,
     StreamSource,
     adapter_accepts_format,
@@ -1429,6 +1427,8 @@ def run_open_store(
         normalizer: ActionNormalizer | None = None,
     ) -> ConvertResult:
         opts = options or ConvertOptions()
+        for src in ref.source_files():
+            _check_not_same_path(src, Path(destination).expanduser())
         if ref.path is not None and (
             from_format is not None or isinstance(st, (Importer, PathImporter))
         ):
@@ -1445,8 +1445,6 @@ def run_open_store(
                 self_contained=self_contained,
                 normalizer=normalizer,
             )
-        for src in ref.source_files():
-            _check_not_same_path(src, Path(destination).expanduser())
         target_spec, _, _ = _resolve_target(registry, to_format)
         info = registry.info_for(st)
         rt_id = adapter_runtime_id(info)
@@ -1583,17 +1581,7 @@ def run_discover_sessions(
                 continue
             seen_formats.add(info.format)
             fmt = info.format
-            try:
-                found = _discover_from_store(adapter, explicit_locs)
-            except StoreOpenError as exc:
-                # An explicit file for another harness is not fatal in an unscoped scan.
-                warnings.warn(
-                    f"Skipping {fmt} store during unscoped discovery: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                continue
-            for ref in found:
+            for ref in _discover_from_store(adapter, explicit_locs):
                 if ref.path is None:
                     results.append(ref)
                     continue

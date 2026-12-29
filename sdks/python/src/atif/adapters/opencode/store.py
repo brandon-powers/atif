@@ -28,10 +28,10 @@ from pathlib import Path
 from typing import Any
 
 from atif.adapters._common._helpers import parse_iso_time
-from atif.adapters.discovery import make_file_session_ref, walk_session_files
-from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef, StoreOpenError
+from atif.adapters.discovery import is_dir_no_symlink, make_file_session_ref, walk_session_files
+from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef
 
-from .folder import is_dir, is_file, listdir, load_folder_session, session_file_for
+from .folder import listdir, load_folder_session, session_file_for
 from .norm import (
     MEDIA_REF_RE,
     as_seq,
@@ -128,6 +128,9 @@ def default_data_dirs(default_locations: Sequence[str]) -> list[Path]:
     return [Path(loc).expanduser() for loc in default_locations]
 
 
+_DB_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+
+
 def resolve_opencode_db_paths(
     location: PathLike | None, default_locations: Sequence[str]
 ) -> list[Path]:
@@ -135,8 +138,8 @@ def resolve_opencode_db_paths(
     if location is not None:
         loc = Path(location).expanduser()
         candidates = (
-            [p for p in listdir(loc, warn=True) if p.suffix in (".db", ".sqlite")]
-            if is_dir(loc)
+            [p for p in listdir(loc, warn=True) if p.suffix in _DB_SUFFIXES and not p.is_symlink()]
+            if is_dir_no_symlink(loc)
             else [loc]
         )
     elif env_db := os.environ.get("OPENCODE_DB", "").strip():
@@ -148,12 +151,14 @@ def resolve_opencode_db_paths(
         candidates = [
             p
             for root in default_data_dirs(default_locations)
+            if is_dir_no_symlink(root)
             for p in listdir(root, warn=True)
-            if p.name == "opencode.db" or (p.name.startswith("opencode-") and p.suffix == ".db")
+            if not p.is_symlink()
+            and (p.name == "opencode.db" or (p.name.startswith("opencode-") and p.suffix == ".db"))
         ]
     seen: dict[str, Path] = {}
     for path in candidates:
-        if is_file(path) and _is_sqlite(path):
+        if os.path.isfile(path) and _is_sqlite(path):
             seen.setdefault(os.path.realpath(path), path)
     return list(seen.values())
 
@@ -164,7 +169,7 @@ def find_export_files(location: PathLike | None, agent: str) -> list[SessionRef]
         return []
     loc = Path(location).expanduser()
     refs: list[SessionRef] = []
-    if is_file(loc):
+    if os.path.isfile(loc):
         with suppress(OSError):
             refs.append(make_file_session_ref(agent, loc, loc.stat()))
     else:
@@ -172,13 +177,15 @@ def find_export_files(location: PathLike | None, agent: str) -> list[SessionRef]
     found = []
     for ref in refs:
         assert ref.path is not None
+        if ref.path.suffix.lower() in _DB_SUFFIXES or session_file_for(ref.path):
+            continue
         with suppress(OSError):
             with ref.path.open("rb") as fh:
                 head = fh.read(65_536)
+                if head.startswith(SQLITE_MAGIC):
+                    continue
                 if len(head) == 65_536 and b"\n" not in head:
                     head += fh.readline(16 * 1024 * 1024)
-            if session_file_for(ref.path):
-                continue
             if looks_like_opencode(head, filename=str(ref.path)):
                 found.append(ref)
     return found
@@ -202,7 +209,11 @@ class _Database:
             self.conn.close()
 
     def _legacy_filter(self) -> tuple[str, tuple[str, ...]] | None:
-        """Limit V1 sessions to those V2 has not yet migrated; V2 leaves the old rows behind."""
+        """Limit V1 sessions to those V2 has not yet migrated; V2 leaves the old rows behind.
+
+        When ``kv['migration.v1-v2']`` is absent or lacks a cursor, only unmigrated V1 rows
+        absent from ``session_v2`` remain visible.
+        """
         state: dict[str, Any] = {}
         if "kv" in self.tables:
             row = self.conn.execute("SELECT value FROM kv WHERE key = 'migration.v1-v2'").fetchone()
@@ -231,7 +242,8 @@ class _Database:
                 else "SELECT NULL session_id, 0 n, 0 upd, 0 size"
             )
             query = (
-                f"SELECT s.*, m.steps, m.n mn, m.upd mu, m.size ms, p.n pn, p.upd pu, p.size ps "
+                f"SELECT s.id, s.parent_id, s.time_created, s.time_updated, "
+                f"m.n mn, m.upd mu, m.size ms, p.n pn, p.upd pu, p.size ps "
                 f"FROM {schema.session} s JOIN (SELECT session_id, {counted} steps, COUNT(*) n, "
                 f"MAX(time_updated) upd, SUM(LENGTH(data)) size FROM {schema.message} "
                 f"GROUP BY session_id) m ON m.session_id = s.id "
@@ -273,7 +285,7 @@ class _Database:
             ),
         )
 
-    def load(self, sid: str, schema: _Schema) -> OpenCodeSessionPayload:
+    def load(self, sid: str, schema: _Schema, *, hydrate: bool = True) -> OpenCodeSessionPayload:
         row = self.conn.execute(f"SELECT * FROM {schema.session} WHERE id = ?", (sid,)).fetchone()
         if row is None:
             raise FileNotFoundError(f"OpenCode session {sid!r} not found.")
@@ -300,20 +312,24 @@ class _Database:
                 data["type"] = mrow["type"]
                 if data["type"] == "assistant":
                     data["content"] = parts.get(mrow["id"], []) + list(as_seq(data.get("content")))
-                self._hydrate(data)
+                if hydrate:
+                    self._hydrate(data)
                 messages.append(data)
             else:
                 messages.append({"info": data, "parts": parts.get(mrow["id"], [])})
+        parent_id = as_str(sess.get("parent_id"))
         return OpenCodeSessionPayload(
             schema.name,
             _session_info(sess, is_v2),
             messages,
             vcs=self._vcs(sess.get("project_id")),
-            root_id=self._root(sid, schema),
+            root_id=self._root(sid, schema, parent_id) if parent_id else sid,
         )
 
-    def _root(self, sid: str, schema: _Schema) -> str:
+    def _root(self, sid: str, schema: _Schema, first_parent: str) -> str:
         def parent_of(current: str) -> str:
+            if current == sid:
+                return first_parent
             row = self.conn.execute(
                 f"SELECT parent_id FROM {schema.session} WHERE id = ?", (current,)
             ).fetchone()
@@ -333,10 +349,11 @@ class _Database:
             state = part.get("state") if isinstance(part, dict) else None
             if isinstance(state, dict):
                 files.extend(as_seq(state.get("content")))
+                files.extend(as_seq(state.get("attachments")))
         for item in files:
             if (
                 isinstance(item, dict)
-                and (ref := MEDIA_REF_RE.match(as_str(item.get("uri"))))
+                and (ref := MEDIA_REF_RE.match(as_str(item.get("uri")) or as_str(item.get("url"))))
                 and (data := self._blob(ref.group(1)))
             ):
                 item["data"] = data
@@ -385,9 +402,13 @@ def _session_info(row: dict[str, Any], is_v2: bool) -> dict[str, Any]:
         info["model"] = model
     if is_v2:
         info["location"] = {"directory": row.get("directory") or ""}
-        if row.get("fork_session_id") and (boundary := json_object(row.get("fork_boundary"))):
-            info["fork"] = {"sessionID": str(row["fork_session_id"]), "boundary": boundary}
-    elif row.get("share_url"):
+        if fork_id := row.get("fork_session_id"):
+            boundary = json_object(row.get("fork_boundary"))
+            info["fork"] = {
+                "sessionID": str(fork_id),
+                **({"boundary": boundary} if boundary else {}),
+            }
+    if row.get("share_url"):
         info["share"] = {"url": str(row["share_url"])}
     info["time"] = {
         key: row[col]
@@ -413,12 +434,18 @@ class OpenCodeStoreSession:
         self._paths = {os.path.realpath(p): Path(os.path.realpath(p)) for p in db_paths}
         self._files = list(files)
         self._dbs: dict[str, _Database] = {}
-        self._children: dict[tuple[str, str], dict[str, str]] = {}
+        self._children: dict[tuple[str, str, str], dict[str, str]] = {}
 
     def _db(self, key: str) -> _Database:
         if key not in self._dbs:
             self._dbs[key] = _Database(self._paths[key])
         return self._dbs[key]
+
+    def _resolve_sqlite(self, ref: SessionRef) -> tuple[str, _Schema] | None:
+        key, schema = ref.extra.get("db_path"), ref.extra.get("schema")
+        if isinstance(key, str) and key in self._paths and schema in _SCHEMAS:
+            return key, _SCHEMAS[schema]
+        return None
 
     def discover(self) -> list[SessionRef]:
         """Discover OpenCode sessions, newest first."""
@@ -428,7 +455,7 @@ class OpenCodeStoreSession:
                 refs = self._db(key).discover(self._agent)
             except sqlite3.Error as exc:
                 if self._explicit:
-                    raise StoreOpenError(
+                    raise ValueError(
                         f"Failed to read OpenCode SQLite database {path}: {exc}"
                     ) from exc
                 continue
@@ -436,7 +463,14 @@ class OpenCodeStoreSession:
                 prev = best.get(ref.session_id)
                 if prev is None or (ref.modified_at or 0) > (prev.modified_at or 0):
                     best[ref.session_id] = ref
-        refs = [*best.values(), *self._files]
+        refs = [
+            *best.values(),
+            *(
+                r
+                for r in self._files
+                if r.extra.get("schema") != "folder" or r.session_id not in best
+            ),
+        ]
         refs.sort(key=lambda r: (r.modified_at or 0.0, r.session_id), reverse=True)
         return refs
 
@@ -445,73 +479,76 @@ class OpenCodeStoreSession:
     ) -> Iterator[dict[str, Any]]:
         """Yield ATIF v2.0 ``EventRecord`` dicts for ``ref``."""
         opts = options or ConvertOptions()
-        if ref.extra.get("schema") != "folder" and ref.path is None:
-            match = next((r for r in self.discover() if r.session_id == ref.session_id), None)
-            if match is not None:
-                ref = match
+        sqlite_loc = self._resolve_sqlite(ref)
+        if (
+            sqlite_loc is None
+            and ref.extra.get("schema") != "folder"
+            and ref.path is None
+            and (
+                match := next((r for r in self.discover() if r.session_id == ref.session_id), None)
+            )
+            is not None
+        ):
+            ref = match
+            sqlite_loc = self._resolve_sqlite(ref)
         if ref.extra.get("schema") == "folder":
-            yield from self._folder_events(ref, opts)
-            return
-        if ref.path is not None and self._adapter is not None:
+            storage = as_str(ref.extra.get("storage"))
+            if not storage:
+                raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
+            root = Path(storage)
+            payload = load_folder_session(root, ref.session_id, session_path=ref.path)
+            self._attach_parent_action(
+                payload,
+                ref.session_id,
+                ("folder", str(root)),
+                lambda p: load_folder_session(root, p),
+            )
+        elif ref.path is not None and self._adapter is not None:
             if opts.filename is None:
                 opts = replace(opts, filename=str(ref.path))
             with ref.path.open("rb") as fh:
                 yield from self._adapter.iter_events(fh, options=opts)
             return
-        key, schema = self._locate(ref)
-        try:
-            db = self._db(key)
-            db.conn.execute("BEGIN")
+        elif sqlite_loc is not None:
+            key, schema = sqlite_loc
             try:
-                payload = db.load(ref.session_id, schema)
-                if parent := as_str(payload.info.get("parentID")):
-                    payload.parent_action_id = self._cached_child_actions(
-                        (str(db.path), parent), lambda: db.load(parent, schema)
-                    ).get(ref.session_id, "")
-            finally:
-                if db.conn.in_transaction:
-                    db.conn.execute("ROLLBACK")
-        except sqlite3.Error as exc:
-            raise ValueError(f"Failed to read OpenCode SQLite database {key}: {exc}") from exc
-        yield from translate_opencode_session_to_atif_events(
-            payload, session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
-        )
-
-    def _folder_events(self, ref: SessionRef, opts: ConvertOptions) -> Iterator[dict[str, Any]]:
-        storage = as_str(ref.extra.get("storage"))
-        if not storage:
+                db = self._db(key)
+                db.conn.execute("BEGIN")
+                try:
+                    payload = db.load(ref.session_id, schema)
+                    self._attach_parent_action(
+                        payload,
+                        ref.session_id,
+                        (schema.name, str(db.path)),
+                        lambda p: db.load(p, schema, hydrate=False),
+                    )
+                finally:
+                    if db.conn.in_transaction:
+                        db.conn.execute("ROLLBACK")
+            except sqlite3.Error as exc:
+                raise ValueError(f"Failed to read OpenCode SQLite database {key}: {exc}") from exc
+        else:
             raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
-        root = Path(storage)
-        payload = load_folder_session(root, ref.session_id)
-        if parent := as_str(payload.info.get("parentID")):
-            payload.parent_action_id = self._cached_child_actions(
-                (str(root), parent), lambda: load_folder_session(root, parent)
-            ).get(ref.session_id, "")
         yield from translate_opencode_session_to_atif_events(
             payload, session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
         )
 
-    def _locate(self, ref: SessionRef) -> tuple[str, _Schema]:
-        for candidate in (ref, None):
-            if candidate is None:
-                candidate = next(
-                    (r for r in self.discover() if r.session_id == ref.session_id), ref
-                )
-            key, schema = candidate.extra.get("db_path"), candidate.extra.get("schema")
-            if key in self._paths and schema in _SCHEMAS:
-                return key, _SCHEMAS[schema]
-        raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
-
-    def _cached_child_actions(
-        self, cache: tuple[str, str], load_parent: Callable[[], OpenCodeSessionPayload]
-    ) -> dict[str, str]:
-        if cache not in self._children:
-            try:
-                events = translate_opencode_session_to_atif_events(load_parent())
-            except FileNotFoundError:
-                events = []
-            self._children[cache] = child_action_ids(events)
-        return self._children[cache]
+    def _attach_parent_action(
+        self,
+        payload: OpenCodeSessionPayload,
+        sid: str,
+        cache_prefix: tuple[str, str],
+        load_parent: Callable[[str], OpenCodeSessionPayload],
+    ) -> None:
+        if parent := as_str(payload.info.get("parentID")):
+            key = (*cache_prefix, parent)
+            if key not in self._children:
+                try:
+                    events = translate_opencode_session_to_atif_events(load_parent(parent))
+                except FileNotFoundError:
+                    events = []
+                self._children[key] = child_action_ids(events)
+            payload.parent_action_id = self._children[key].get(sid, "")
 
     def close(self) -> None:
         """Close every open read-only connection."""
@@ -524,6 +561,5 @@ class OpenCodeStoreSession:
 __all__ = [
     "OpenCodeStoreSession",
     "find_export_files",
-    "is_file",
     "resolve_opencode_db_paths",
 ]

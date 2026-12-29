@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +27,7 @@ from .norm import (
     decode_opencode_text,
     is_future_run_json,
     is_opencode_export,
+    is_opencode_session_info,
     is_run_json,
     load_json,
 )
@@ -35,6 +36,11 @@ SQLITE_MAGIC = b"SQLite format 3\x00"
 _SQLITE_STREAM_MSG = (
     "OpenCode SQLite database detected; use 'atif sync --from opencode --in <db> --out <dir>' "
     "instead of converting the .db file directly."
+)
+_SESSION_INFO_MSG = (
+    "OpenCode pre-1.2 session JSON needs its storage/session, storage/message, "
+    "and storage/part files; use 'atif sync --from opencode --in <storage-dir>' "
+    "or convert the session file from that tree."
 )
 _CORRUPT_JSONL = "OpenCode JSONL contains a corrupt record."
 _FOREIGN_JSONL = "OpenCode JSONL contains a non-OpenCode record."
@@ -64,24 +70,23 @@ def _json_object_line(text: str) -> dict[str, Any] | None:
     return obj
 
 
-def _jsonl_objects(lines: Iterator[str] | Sequence[str]) -> list[dict[str, Any]]:
-    """Decode JSONL objects, rejecting a corrupt non-empty record."""
-    return [obj for raw in lines if (obj := _json_object_line(raw)) is not None]
-
-
 def _items(text: str) -> list[dict[str, Any]]:
-    if not text:
+    if not text.startswith(("{", "[")):
         return []
+    first, sep, rest = text.partition("\n")
+    if sep and isinstance(first_obj := load_json(first.strip()), dict):
+        return [
+            first_obj,
+            *(obj for ln in rest.split("\n") if (obj := _json_object_line(ln)) is not None),
+        ]
     whole = load_json(text)
     if isinstance(whole, dict):
         return [whole]
     if isinstance(whole, list):
         if not all(isinstance(x, dict) for x in whole):
             raise UnsupportedFormatError(_CORRUPT_JSONL)
-        return list(whole)
-    if not text.startswith(("{", "[")):
-        return []
-    return _jsonl_objects(text.split("\n"))
+        return whole
+    raise UnsupportedFormatError(_CORRUPT_JSONL)
 
 
 def _export_payload(item: Mapping[str, Any]) -> OpenCodeSessionPayload:
@@ -93,75 +98,55 @@ def _export_payload(item: Mapping[str, Any]) -> OpenCodeSessionPayload:
     return OpenCodeSessionPayload("v1" if is_v1 else "v2", info, messages)
 
 
-def _record_kind(item: Mapping[str, Any]) -> str:
-    if is_opencode_export(item):
-        return "export"
-    if is_run_json(item):
-        return "run"
-    if is_future_run_json(item):
-        return "future"
-    return "foreign"
-
-
-def _note_kind(kind: str, saw_opencode: bool, saw_foreign: bool) -> tuple[bool, bool]:
-    if kind == "future":
-        return saw_opencode, saw_foreign
-    if kind == "foreign":
-        saw_foreign = True
-    else:
-        saw_opencode = True
-    if saw_foreign and saw_opencode:
-        raise UnsupportedFormatError(_FOREIGN_JSONL)
-    return saw_opencode, saw_foreign
-
-
-def parse_opencode_stream(
-    raw: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
-) -> list[OpenCodeSessionPayload]:
-    """Parse OpenCode export JSON/JSONL or ``run --format json`` NDJSON into sessions."""
-    if isinstance(raw, (bytes, bytearray)) and bytes(raw[:16]) == SQLITE_MAGIC:
-        raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
-    if isinstance(raw, (str, bytes, bytearray)):
-        items: Sequence[Any] = _items(decode_opencode_text(raw))
-    elif isinstance(raw, Mapping):
-        items = [raw]
-    else:
-        items = raw
-
-    exports: list[OpenCodeSessionPayload] = []
-    runs: dict[str, list[dict[str, Any]]] = {}
+def _iter_classified(items: Iterable[Any]) -> Iterator[OpenCodeSessionPayload]:
+    """Classify JSON objects into export payloads and grouped run-json sessions."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
     saw_opencode = False
     saw_foreign = False
     for item in items:
         if not isinstance(item, Mapping):
             raise UnsupportedFormatError(_CORRUPT_JSONL)
-        kind = _record_kind(item)
-        if kind == "future":
+        if is_opencode_export(item):
+            saw_opencode = True
+            if saw_foreign:
+                raise UnsupportedFormatError(_FOREIGN_JSONL)
+            yield _export_payload(item)
+        elif is_run_json(item):
+            saw_opencode = True
+            if saw_foreign:
+                raise UnsupportedFormatError(_FOREIGN_JSONL)
+            grouped.setdefault(item["sessionID"].strip(), []).append(dict(item))
+        elif is_future_run_json(item):
             continue
-        if kind == "foreign":
-            saw_foreign = True
-            continue
-        saw_opencode = True
-        if kind == "export":
-            exports.append(_export_payload(item))
+        elif is_opencode_session_info(item):
+            raise UnsupportedFormatError(_SESSION_INFO_MSG)
         else:
-            runs.setdefault(item["sessionID"].strip(), []).append(dict(item))
-    if saw_foreign and saw_opencode:
-        raise UnsupportedFormatError(_FOREIGN_JSONL)
-    if not saw_opencode:
-        return []
-    return exports + list(_run_payloads(runs))
+            saw_foreign = True
+            if saw_opencode:
+                raise UnsupportedFormatError(_FOREIGN_JSONL)
+    for sid in list(grouped):
+        yield OpenCodeSessionPayload("run-json", {"id": sid}, events=grouped.pop(sid))
+
+
+def parse_opencode_stream(
+    raw: str | bytes | bytearray | Mapping[str, Any] | Iterable[Any],
+) -> list[OpenCodeSessionPayload]:
+    """Parse OpenCode export JSON/JSONL or ``run --format json`` NDJSON into sessions."""
+    if isinstance(raw, (bytes, bytearray)) and bytes(raw[:16]) == SQLITE_MAGIC:
+        raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
+    if isinstance(raw, (str, bytes, bytearray)):
+        items: Iterable[Any] = _items(decode_opencode_text(raw))
+    elif isinstance(raw, Mapping):
+        items = (raw,)
+    else:
+        items = raw
+    return list(_iter_classified(items))
 
 
 def _iter_json_lines(stream: Any) -> Iterator[dict[str, Any]]:
     for line in stream:
         if (obj := _json_object_line(line.decode("utf-8", errors="replace"))) is not None:
             yield obj
-
-
-def _run_payloads(grouped: dict[str, list[dict[str, Any]]]) -> Iterator[OpenCodeSessionPayload]:
-    for sid in list(grouped):
-        yield OpenCodeSessionPayload("run-json", {"id": sid}, events=grouped.pop(sid))
 
 
 def iter_opencode_stream_payloads(stream: Any) -> Any:
@@ -172,39 +157,22 @@ def iter_opencode_stream_payloads(stream: Any) -> Any:
     then. Pretty-printed JSON and arrays fall back to the buffered parser.
     """
     first_line = b""
-    while chunk := stream.readline():
+    head = stream.readline(len(SQLITE_MAGIC))
+    if head == SQLITE_MAGIC:
+        raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
+    while head:
+        chunk = head if head.endswith(b"\n") else head + stream.readline()
         if chunk.strip():
             first_line = chunk
             break
+        head = stream.readline()
     if not first_line:
         return iter(())
-    if first_line.startswith(SQLITE_MAGIC):
-        raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
 
     first_text = decode_opencode_text(first_line)
-    if not first_text.startswith("{"):
+    if not first_text.startswith("{") or not isinstance(first_obj := load_json(first_text), dict):
         return first_line + stream.read()
-    first_obj = load_json(first_text)
-    if not isinstance(first_obj, dict):
-        return first_line + stream.read()
-
-    def _yield_payloads() -> Iterator[OpenCodeSessionPayload]:
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        pending_exports: list[OpenCodeSessionPayload] = []
-        saw_opencode = False
-        saw_foreign = False
-        for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
-            kind = _record_kind(obj)
-            saw_opencode, saw_foreign = _note_kind(kind, saw_opencode, saw_foreign)
-            if kind == "export":
-                pending_exports.append(_export_payload(obj))
-            elif kind == "run":
-                grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
-            yield from pending_exports
-            pending_exports.clear()
-        yield from _run_payloads(grouped)
-
-    return _yield_payloads()
+    return _iter_classified(itertools.chain((first_obj,), _iter_json_lines(stream)))
 
 
 __all__ = [

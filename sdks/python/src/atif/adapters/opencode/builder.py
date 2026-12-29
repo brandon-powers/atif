@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import Any
 
+from atif.adapters._common._helpers import format_iso, parse_iso_time
 from atif.adapters._common.events import make_atif_event
 from atif.adapters._common.normalize import parse_non_negative_float, parse_tool_args
 
@@ -157,25 +159,39 @@ class Builder:
         self.header_role, self.header_model, self.header_cwd = "", NO_MODEL, ""
         self.events: list[dict[str, Any]] = []
         self.max_ts = ""
+        self._max_dt: datetime | None = None
+        self._header_ext: dict[str, Any] = {}
         self._action_ids: set[str] = set()
         self._window: list[str] = []
         self._message_start: dict[str, int] = {}
         self.status: str | None = None
         self.error: dict[str, Any] | None = None
         self._copied = False
-        self._fork_boundary_event = ""
         self.attributed_cost = 0.0
         fork = as_mapping(info.get("fork"))
         self._fork_origin = as_str(fork.get("sessionID"))
+        self._fork_boundary_id = as_str(as_mapping(fork.get("boundary")).get("messageID"))
+        self._copied_ids: set[str] | None = None
         self._fork_created = iso_time(as_mapping(info.get("time")).get("created"))
 
     def observe(self, raw: Any) -> str:
-        if ts := iso_time(raw):
-            self.max_ts = later_time(self.max_ts, ts)
-            return ts
-        return ""
+        if not raw or (dt := parse_iso_time(raw)) is None:
+            return ""
+        ts = format_iso(dt)
+        if self._max_dt is None or dt >= self._max_dt:
+            self._max_dt, self.max_ts = dt, ts
+        return ts
 
     def emit(self, prefix: str, ts: str, *, response_id: str | None = None, **payload: Any) -> None:
+        if "step" in payload:
+            step = payload["step"]
+            if self._copied and self._fork_origin and self._fork_origin != self.trajectory_id:
+                step["original_trajectory_id"] = self._fork_origin
+                step["original_trajectory_reason"] = "fork"
+            if not self._copied:
+                metrics = as_mapping(step.get("metrics"))
+                if (cost := parse_non_negative_float(metrics.get("cost_usd"))) is not None:
+                    self.attributed_cost += cost
         event_id = f"{prefix}-{len(self.events) + 1}"
         rec = make_atif_event(
             session_id=self.session_id,
@@ -188,11 +204,6 @@ class Builder:
         self.events.append(rec)
         if "step" in payload:
             self._window.append(event_id)
-            if self._copied:
-                self._fork_boundary_event = event_id
-            metrics = as_mapping(payload["step"].get("metrics"))
-            if (cost := parse_non_negative_float(metrics.get("cost_usd"))) is not None:
-                self.attributed_cost += cost
 
     def header(self, ts: str) -> None:
         if self.events:
@@ -218,6 +229,7 @@ class Builder:
         fork = as_mapping(info.get("fork"))
         if boundary := as_mapping(fork.get("boundary")):
             ext["fork_boundary"] = dict(boundary)
+        self._header_ext = ext
         patch: dict[str, Any] = {"agent": agent, "extensions": {OPENCODE_EXT_NAMESPACE: ext}}
         if title := as_str(info.get("title")):
             patch["title"] = title
@@ -238,6 +250,18 @@ class Builder:
         inside = not (root and cwd) or cwd == root or cwd.startswith(f"{root}/")
         return build_environment(self.cwd, self.vcs if inside else None)
 
+    def set_fork_messages(self, message_ids: Iterable[str]) -> None:
+        """Use ``info.fork.boundary.messageID`` to mark copied prefix when present."""
+        if not self._fork_boundary_id or not self._fork_origin:
+            return
+        seen: list[str] = []
+        for mid in message_ids:
+            if mid:
+                seen.append(mid)
+                if mid == self._fork_boundary_id:
+                    self._copied_ids = set(seen)
+                    return
+
     def begin_message(self, message_id: str, ts: str) -> None:
         self.header(ts)
         self._copied = self._is_copied_fork_message(message_id, ts)
@@ -247,13 +271,11 @@ class Builder:
     def _is_copied_fork_message(self, message_id: str, ts: str) -> bool:
         if not self._fork_origin or self._fork_origin == self.trajectory_id:
             return False
+        if self._copied_ids is not None:
+            return message_id in self._copied_ids
         if message_id and _FORK_COPY_ID.match(message_id):
             return True
         return bool(ts and self._fork_created and ts < self._fork_created)
-
-    def mark_native(self) -> None:
-        """Stop treating later steps as copied fork prefix."""
-        self._copied = False
 
     def set_context(self, *, model: Model = NO_MODEL, role: str = "", cwd: str = "") -> None:
         """Track the active model, agent, and working directory."""
@@ -485,9 +507,12 @@ class Builder:
         patch["status"] = self.status or "completed"
         if self.error is not None:
             patch["error"] = self.error
-        if self._fork_boundary_event:
-            # Copied prefix ends here. Events omit derived original_trajectory_* fields.
-            patch["parent_event_id"] = self._fork_boundary_event
+        if (session_cost := parse_non_negative_float(self.info.get("cost"))) is not None:
+            residual = round(session_cost - self.attributed_cost, 10)
+            if residual > 1e-9:
+                patch["extensions"] = {
+                    OPENCODE_EXT_NAMESPACE: {**self._header_ext, "unattributed_cost_usd": residual}
+                }
         self.emit("oc-end", self.max_ts, trajectory=patch)
         return self.events
 

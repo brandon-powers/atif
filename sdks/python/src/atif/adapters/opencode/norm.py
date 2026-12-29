@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -109,11 +110,11 @@ def iso_time(value: Any) -> str:
 
 
 def later_time(first: str, second: str) -> str:
-    """Return the later of two RFC 3339 timestamps, ignoring empty values."""
+    """Return the later of two RFC 3339 timestamps, ignoring empty or invalid values."""
     if not first or not second:
         return first or second
     a, b = parse_iso_time(first), parse_iso_time(second)
-    return first if a is not None and b is not None and b < a else second
+    return first if a is not None and (b is None or b < a) else second
 
 
 def duration_ms(start: Any, end: Any) -> float | None:
@@ -138,21 +139,20 @@ def append_text(parts: list[dict[str, Any]], text: str) -> None:
         parts.append({"type": "text", "text": text})
 
 
-def reasoning_signature(part: Mapping[str, Any]) -> str:
-    """Find a reasoning signature in V2 ``native``/``state`` or ``metadata`` provider data."""
-    for key in ("native", "state", "metadata"):
-        data = as_mapping(part.get(key))
-        for candidate in (data, *data.values()):
-            for sig_key in _SIGNATURE_KEYS:
-                if sig := as_str(as_mapping(candidate).get(sig_key)):
-                    return sig
-    return ""
-
-
 def append_reasoning(parts: list[dict[str, Any]], part: Mapping[str, Any]) -> None:
     """Append a reasoning part, keeping unsigned neighbours separated by a newline."""
     text = part.get("text") if isinstance(part.get("text"), str) else ""
-    sig = reasoning_signature(part)
+    sig = next(
+        (
+            s
+            for key in ("native", "state", "metadata")
+            for data in (as_mapping(part.get(key)),)
+            for cand in (data, *data.values())
+            for sig_key in _SIGNATURE_KEYS
+            if (s := as_str(as_mapping(cand).get(sig_key)))
+        ),
+        "",
+    )
     if not text and not sig:
         return
     prev = as_mapping(parts[-1].get("reasoning")) if parts else {}
@@ -270,11 +270,11 @@ def normalize_error_info(raw_error: Any) -> dict[str, Any] | None:
 
 def error_stop_reason(info: Mapping[str, Any] | None) -> str:
     """Map an ``ErrorInfo`` produced by :func:`normalize_error_info` to a ``StopReason``."""
-    code = str(as_mapping(info).get("code") or "")
+    data = as_mapping(info)
+    code = str(data.get("code") or "")
     if code in _ERROR_STOP_REASONS:
         return _ERROR_STOP_REASONS[code]
-    msg = str(as_mapping(info).get("message") or "")
-    if code in _OVERFLOW_CODES and _OVERFLOW_RE.search(msg):
+    if code in _OVERFLOW_CODES and _OVERFLOW_RE.search(str(data.get("message") or "")):
         return "context_limit"
     return "errored"
 
@@ -319,11 +319,6 @@ def tool_approval(info: Mapping[str, Any], decision_time: str = "") -> dict[str,
     return approval
 
 
-def _media_type_part(mime: str) -> str:
-    head = mime.lower().split("/", 1)[0]
-    return head if head in ("image", "audio", "video") else "document"
-
-
 def file_part(item: Mapping[str, Any]) -> dict[str, Any] | None:
     """Convert a V1 ``FilePart``, V2 prompt attachment, or V2 tool file into ATIF."""
     mime = as_str(item.get("mime")) or "application/octet-stream"
@@ -340,7 +335,8 @@ def file_part(item: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     if name := as_str(item.get("filename")) or as_str(item.get("name")):
         src["filename"] = name
-    return {"type": _media_type_part(mime), "source": src}
+    head = mime.lower().split("/", 1)[0]
+    return {"type": head if head in ("image", "audio", "video") else "document", "source": src}
 
 
 def tool_output(state: Mapping[str, Any], *, enveloped: bool = False) -> list[dict[str, Any]]:
@@ -417,13 +413,11 @@ _JSON_NUMBER_PREFIX = re.compile(r"-?(?:0|[1-9]\d*)?(?:\.\d*)?(?:[eE][+-]?\d*)?"
 _JSON_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
 
-def _finite_float(raw: str) -> float | None:
-    val = float(raw)
-    return val if val not in (float("inf"), float("-inf")) else None
-
-
 # One decoder for every OpenCode input; non-finite numbers become null.
-_DECODER = json.JSONDecoder(parse_float=_finite_float, parse_constant=lambda _: None)
+_DECODER = json.JSONDecoder(
+    parse_float=lambda s: v if math.isfinite(v := float(s)) else None,
+    parse_constant=lambda _: None,
+)
 
 
 def load_json(text: str) -> Any:
@@ -436,8 +430,7 @@ def load_json(text: str) -> Any:
 
 def load_json_dict(text: str) -> dict[str, Any] | None:
     """Decode JSON text into an object, or ``None`` when it is not a dict."""
-    val = load_json(text)
-    return val if isinstance(val, dict) else None
+    return val if isinstance(val := load_json(text), dict) else None
 
 
 def json_object(raw: Any) -> dict[str, Any]:
@@ -555,15 +548,6 @@ def is_future_run_json(obj: Mapping[str, Any]) -> bool:
     )
 
 
-def _is_opencode_record(obj: Mapping[str, Any]) -> bool:
-    return (
-        is_opencode_export(obj)
-        or is_run_json(obj)
-        or is_future_run_json(obj)
-        or is_opencode_session_info(obj)
-    )
-
-
 def _is_truncated_export(text: str) -> bool:
     """Detect an export cut off by detection sampling by decoding only its ``info``."""
     if not (match := _EXPORT_START_RE.match(text)):
@@ -591,56 +575,59 @@ def _cut_json_line(line: str) -> bool:
     try:
         json.loads(text)
     except json.JSONDecodeError as exc:
-        if exc.msg.startswith("Unterminated"):
-            return True
         rest = text[exc.pos :]
-        if not rest:
-            return True
-        if any(literal.startswith(rest) for literal in _JSON_LITERALS):
-            return True
-        return bool(_JSON_NUMBER_PREFIX.fullmatch(rest) and not _JSON_NUMBER.fullmatch(rest))
+        return (
+            exc.msg.startswith("Unterminated")
+            or not rest
+            or any(lit.startswith(rest) for lit in _JSON_LITERALS)
+            or bool(_JSON_NUMBER_PREFIX.fullmatch(rest) and not _JSON_NUMBER.fullmatch(rest))
+        )
     except (ValueError, RecursionError):
         return False
     return False
 
 
-def _looks_like_opencode_jsonl(lines: Sequence[str], *, complete_last: bool) -> bool:
+def _looks_like_opencode_jsonl(
+    lines: Sequence[str], first_obj: dict[str, Any], *, complete_last: bool
+) -> bool:
     matched = False
     last = len(lines) - 1
     for idx, line in enumerate(lines):
         stripped = line.strip()
-        obj = load_json(stripped)
+        obj = first_obj if idx == 0 else load_json(stripped)
         if obj is None:
             return matched and idx == last and not complete_last and _cut_json_line(stripped)
-        if not isinstance(obj, dict) or not _is_opencode_record(obj):
+        if not isinstance(obj, dict):
             return False
         if is_opencode_export(obj) or is_run_json(obj) or is_opencode_session_info(obj):
             matched = True
+        elif not is_future_run_json(obj):
+            return False
     return matched
-
-
-def _filename_rejects_opencode(filename: str | None) -> bool:
-    if not filename:
-        return False
-    name = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return name.endswith((".db", ".sqlite", ".sqlite3", ".atif.jsonl", ".atif-e.jsonl"))
 
 
 def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = None) -> bool:
     """Return ``True`` if ``raw`` is an OpenCode export, run log, or session JSON."""
-    if _filename_rejects_opencode(filename):
+    if filename and filename.replace("\\", "/").rsplit("/", 1)[-1].lower().endswith(
+        (".db", ".sqlite", ".sqlite3", ".atif.jsonl", ".atif-e.jsonl")
+    ):
         return False
     text = decode_opencode_text(raw)
     if not text.startswith(("{", "[")):
         return False
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    first_obj = load_json(lines[0].strip()) if len(lines) > 1 else None
+    if isinstance(first_obj, dict):
+        return _looks_like_opencode_jsonl(
+            lines,
+            first_obj,
+            complete_last=(
+                raw.endswith(("\n", "\r")) if isinstance(raw, str) else raw.endswith((b"\n", b"\r"))
+            ),
+        )
     whole = load_json(text) if text.endswith(("}", "]")) else None
     if isinstance(whole, dict):
         return is_opencode_export(whole) or is_run_json(whole) or is_opencode_session_info(whole)
     if isinstance(whole, list):
         return bool(whole) and all(is_opencode_export(x) for x in whole)
-
-    lines = [ln for ln in text.split("\n") if ln.strip()]
-    if lines and isinstance(load_json(lines[0].strip()), dict):
-        raw_text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", errors="replace")
-        return _looks_like_opencode_jsonl(lines, complete_last=raw_text.endswith(("\n", "\r")))
     return _is_truncated_export(text)

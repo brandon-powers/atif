@@ -17,14 +17,14 @@
 from __future__ import annotations
 
 import os
+import stat
 import warnings
 from collections.abc import Sequence
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from atif.adapters._common._helpers import parse_iso_time
-from atif.adapters.discovery import make_file_session_ref
+from atif.adapters.discovery import is_dir_no_symlink
 from atif.adapters.protocol import PathLike, SessionRef
 
 from .norm import as_str, load_json_dict, root_session_id, vcs_from_project
@@ -35,7 +35,16 @@ _MESSAGE = "message"
 _PART = "part"
 
 
+def _is_reg(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
+    if not _is_reg(path):
+        return None
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
@@ -43,61 +52,27 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return load_json_dict(raw)
 
 
-def is_dir(path: Path) -> bool:
-    try:
-        return path.is_dir()
-    except OSError:
-        return False
-
-
-def is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-
 def is_storage_root(path: Path) -> bool:
     """Return ``True`` when ``path`` is a pre-1.2 ``storage/`` directory."""
-    return is_dir(path / _SESSION) and is_dir(path / _MESSAGE)
-
-
-def storage_root_for(path: Path) -> Path | None:
-    """Return the ``storage/`` root that contains ``path``, if any."""
-    try:
-        resolved = path.expanduser()
-    except OSError:
-        return None
-    candidates = [resolved]
-    if is_file(resolved):
-        candidates.append(resolved.parent)
-    for start in candidates:
-        cur = start
-        for _ in range(6):
-            if is_storage_root(cur):
-                return cur
-            if is_storage_root(cur / "storage"):
-                return cur / "storage"
-            if cur.parent == cur:
-                break
-            cur = cur.parent
-    return None
+    return (
+        is_dir_no_symlink(path)
+        and is_dir_no_symlink(path / _SESSION)
+        and is_dir_no_symlink(path / _MESSAGE)
+    )
 
 
 def session_file_for(path: Path) -> Path | None:
-    """Return ``path`` when it is a ``storage/session/<project>/<session>.json`` file."""
-    if not is_file(path) or path.suffix != ".json":
+    """Return ``path`` when it is directly a ``storage/session/<project>/<session>.json`` file."""
+    loc = Path(os.path.abspath(path.expanduser()))
+    if loc.suffix != ".json" or not _is_reg(loc):
         return None
-    root = storage_root_for(path)
-    if root is None:
-        return None
-    try:
-        rel = path.resolve().relative_to(root.resolve())
-    except (OSError, ValueError):
-        return None
-    parts = rel.parts
-    if len(parts) == 3 and parts[0] == _SESSION and parts[2].endswith(".json"):
-        return path
+    proj = loc.parent
+    if (
+        proj.parent.name == _SESSION
+        and is_dir_no_symlink(proj)
+        and is_storage_root(proj.parent.parent)
+    ):
+        return loc
     return None
 
 
@@ -117,95 +92,65 @@ def listdir(directory: Path, *, warn: bool = False) -> list[Path]:
 
 
 def _json_files(directory: Path) -> list[Path]:
-    return [p for p in listdir(directory) if p.suffix == ".json" and is_file(p)]
-
-
-def _fill_ids(record: dict[str, Any], **ids: str) -> dict[str, Any]:
-    filled = dict(record)
-    for key, value in ids.items():
-        if not filled.get(key) and value:
-            filled[key] = value
-    return filled
+    if not is_dir_no_symlink(directory):
+        return []
+    return [p for p in listdir(directory) if p.suffix == ".json" and _is_reg(p)]
 
 
 def _session_files(root: Path) -> list[Path]:
-    found: list[Path] = []
-    for project in listdir(root / _SESSION):
-        if is_dir(project):
-            found.extend(_json_files(project))
-    return found
+    return [p for project in listdir(root / _SESSION) for p in _json_files(project)]
 
 
-def _part_files(root: Path, message_id: str) -> list[Path]:
-    return _json_files(root / _PART / message_id)
+def _fill_ids(record: dict[str, Any], **ids: str) -> dict[str, Any]:
+    return {**record, **{k: v for k, v in ids.items() if v and not record.get(k)}}
 
 
-def _message_files(root: Path, session_id: str) -> list[Path]:
-    return _json_files(root / _MESSAGE / session_id)
-
-
-def folder_session_files(root: Path, session_id: str) -> tuple[Path, ...]:
-    """Return every JSON file that belongs to ``session_id``."""
-    files: list[Path] = []
-    for session in _session_files(root):
-        if session.stem == session_id:
-            files.append(session)
-            break
-    for message in _message_files(root, session_id):
-        files.append(message)
-        files.extend(_part_files(root, message.stem))
-    return tuple(files)
-
-
-def _created(record: dict[str, Any]) -> tuple[Any, str]:
+def _created(record: dict[str, Any]) -> tuple[float, str]:
     time = record.get("time")
-    created = time.get("created") if isinstance(time, dict) else None
-    return (created if created is not None else 0, as_str(record.get("id")))
+    dt = parse_iso_time(time.get("created")) if isinstance(time, dict) else None
+    return (dt.timestamp() if dt is not None else 0.0, as_str(record.get("id")))
 
 
-def load_folder_session(root: Path, session_id: str) -> OpenCodeSessionPayload:
+def load_folder_session(
+    root: Path, session_id: str, *, session_path: Path | None = None
+) -> OpenCodeSessionPayload:
     """Rebuild a V1 export payload from ``storage/session|message|part`` files."""
-    session_path = next((p for p in _session_files(root) if p.stem == session_id), None)
     if session_path is None:
+        session_path = next((p for p in _session_files(root) if p.stem == session_id), None)
+    if session_path is None or (info := _read_json(session_path)) is None:
         raise FileNotFoundError(f"OpenCode session {session_id!r} not found.")
-    info = _read_json(session_path)
-    if info is None:
-        raise FileNotFoundError(f"OpenCode session {session_id!r} not found.")
-    info = _fill_ids(info, id=session_id)
-    if not info.get("projectID"):
-        info["projectID"] = session_path.parent.name
+    info = _fill_ids(info, id=session_id, projectID=session_path.parent.name)
+    if not info.get("share"):
+        for subdir in ("session_share", "share"):
+            if (sidecar := _read_json(root / subdir / f"{session_id}.json")) and (
+                url := as_str(sidecar.get("url"))
+            ):
+                info["share"] = {"url": url}
+                break
     messages: list[dict[str, Any]] = []
-    for message_path in _message_files(root, session_id):
-        message = _read_json(message_path)
-        if message is None:
+    for msg_path in _json_files(root / _MESSAGE / session_id):
+        if (msg := _read_json(msg_path)) is None:
             continue
-        message = _fill_ids(message, id=message_path.stem, sessionID=session_id)
-        parts: list[dict[str, Any]] = []
-        for part_path in _part_files(root, message_path.stem):
-            part = _read_json(part_path)
-            if part is None:
-                continue
-            parts.append(
-                _fill_ids(
-                    part,
-                    id=part_path.stem,
-                    messageID=message_path.stem,
-                    sessionID=session_id,
-                )
-            )
+        mid = msg_path.stem
+        parts = [
+            _fill_ids(part, id=p.stem, messageID=mid, sessionID=session_id)
+            for p in _json_files(root / _PART / mid)
+            if (part := _read_json(p)) is not None
+        ]
         parts.sort(key=lambda part: as_str(part.get("id")))
-        messages.append({"info": message, "parts": parts})
+        messages.append({"info": _fill_ids(msg, id=mid, sessionID=session_id), "parts": parts})
     messages.sort(key=lambda item: _created(item["info"]))
+    parent_id, project_id = as_str(info.get("parentID")), as_str(info.get("projectID"))
     return OpenCodeSessionPayload(
         "v1",
         info,
         messages,
         vcs=(
             vcs_from_project(_read_json(root / "project" / f"{project_id}.json"))
-            if (project_id := as_str(info.get("projectID")))
+            if project_id
             else None
         ),
-        root_id=_root_id(root, session_id),
+        root_id=_root_id(root, session_id, parent_id) if parent_id else session_id,
     )
 
 
@@ -214,16 +159,15 @@ def load_folder_session_from_path(path: Path) -> OpenCodeSessionPayload | None:
     session = session_file_for(path)
     if session is None:
         return None
-    root = storage_root_for(session)
-    if root is None:
-        return None
-    return load_folder_session(root, session.stem)
+    return load_folder_session(session.parent.parent.parent, session.stem, session_path=session)
 
 
-def _root_id(root: Path, session_id: str) -> str:
+def _root_id(root: Path, session_id: str, first_parent: str) -> str:
     sessions = {path.stem: path for path in _session_files(root)}
 
     def parent_of(sid: str) -> str:
+        if sid == session_id:
+            return first_parent
         info = _read_json(sessions[sid]) if sid in sessions else None
         return as_str(info.get("parentID")) if info else ""
 
@@ -235,37 +179,43 @@ def _ref(agent: str, root: Path, session_path: Path) -> SessionRef | None:
     if info is None:
         return None
     session_id = session_path.stem
-    messages = _message_files(root, session_id)
+    messages = _json_files(root / _MESSAGE / session_id)
     if not messages:
         return None
-    files = folder_session_files(root, session_id)
+    files = [session_path]
+    for message in messages:
+        files.append(message)
+        files.extend(_json_files(root / _PART / message.stem))
+    for subdir in ("session_share", "share"):
+        if _is_reg(sidecar := root / subdir / f"{session_id}.json"):
+            files.append(sidecar)
     size = 0
-    newest = 0.0
+    newest_ns = 0
+    session_st: os.stat_result | None = None
     for path in files:
-        with suppress(OSError):
-            st = path.stat()
-            size += st.st_size
-            newest = max(newest, st.st_mtime)
-    updated = None
-    time = info.get("time")
-    if isinstance(time, dict):
-        updated = time.get("updated") or time.get("created")
-    when = parse_iso_time(updated) if updated else None
-    try:
-        st = session_path.stat()
-    except OSError:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if path == session_path:
+            session_st = st
+        size += st.st_size
+        newest_ns = max(newest_ns, st.st_mtime_ns)
+    if session_st is None:
         return None
-    ref = make_file_session_ref(agent, session_path, st, session_id=session_id)
+    time = info.get("time")
+    updated = (time.get("updated") or time.get("created")) if isinstance(time, dict) else None
+    when = parse_iso_time(updated) if updated else None
     return SessionRef(
         session_id=session_id,
         agent=agent,
         parent_session_id=as_str(info.get("parentID")) or None,
-        etag=f"folder:{len(files)}:{size}:{int(newest)}",
-        modified_at=when.timestamp() if when else ref.modified_at,
+        etag=f"folder:{len(files)}:{size}:{newest_ns}",
+        modified_at=when.timestamp() if when else session_st.st_mtime,
         size=size,
         path=session_path,
         extra={"schema": "folder", "storage": str(root)},
-        backing_files=files,
+        backing_files=tuple(files),
     )
 
 
@@ -273,23 +223,28 @@ def find_folder_sessions(
     location: PathLike | None,
     agent: str,
     default_data_dirs: Sequence[Path],
+    *,
+    db_paths: Sequence[Path] = (),
 ) -> list[SessionRef]:
     """Discover pre-1.2 JSON-folder sessions at ``location`` or the default data dirs."""
     roots: list[Path] = []
     if location is not None:
         loc = Path(location).expanduser()
         if session := session_file_for(loc):
-            root = storage_root_for(session)
-            if root is None:
-                return []
-            ref = _ref(agent, root, session)
+            ref = _ref(agent, session.parent.parent.parent, session)
             return [ref] if ref else []
-        if root := storage_root_for(loc):
-            roots.append(root)
-    else:
+        if is_storage_root(loc):
+            roots.append(loc)
+        elif not db_paths and is_dir_no_symlink(loc) and is_storage_root(loc / "storage"):
+            roots.append(loc / "storage")
+    elif not os.environ.get("OPENCODE_DB", "").strip():
+        db_parents = {os.path.realpath(p.parent) for p in db_paths}
         for data in default_data_dirs:
-            storage = data / "storage"
-            if is_storage_root(storage):
+            if (
+                is_dir_no_symlink(data)
+                and os.path.realpath(data) not in db_parents
+                and is_storage_root(storage := data / "storage")
+            ):
                 roots.append(storage)
     found: dict[str, SessionRef] = {}
     seen_roots: set[str] = set()
@@ -303,20 +258,16 @@ def find_folder_sessions(
             if ref is None:
                 continue
             prev = found.get(ref.session_id)
-            if prev is None or (ref.modified_at or 0) > (prev.modified_at or 0):
+            if prev is None or (ref.modified_at or 0.0) > (prev.modified_at or 0.0):
                 found[ref.session_id] = ref
     return list(found.values())
 
 
 __all__ = [
     "find_folder_sessions",
-    "folder_session_files",
-    "is_dir",
-    "is_file",
     "is_storage_root",
     "listdir",
     "load_folder_session",
     "load_folder_session_from_path",
     "session_file_for",
-    "storage_root_for",
 ]

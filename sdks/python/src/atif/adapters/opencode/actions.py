@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -59,6 +60,8 @@ _FILE_OPERATIONS = {
 _EXT_GLOB_RE = re.compile(r"^\*\.([A-Za-z0-9]+)$")
 _TASK_ID_RE = re.compile(r'(?:task_id: |sessionID: |<task id="|<subagent sessionID=")(ses[\w-]+)')
 _MCP_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]")
+_NESTED_MCP_RE = re.compile(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)$")
+_WRITE_RESULT_RE = re.compile(r"^(Created|Wrote) file successfully(?=$|[:.\s])")
 
 
 def _normalize_args(tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -115,13 +118,45 @@ def _file_changes(meta: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [{**filediff, "patch": diff}] if diff or filediff else []
 
 
-def _same_file(target: str, change: Mapping[str, Any]) -> bool:
-    target = target.replace("\\", "/")
-    for key in ("file", "movePath", "filePath", "relativePath"):
-        cand = as_str(change.get(key)).replace("\\", "/")
-        if cand and (cand == target or cand.endswith(f"/{target}") or target.endswith(f"/{cand}")):
-            return True
-    return False
+def _norm_path(raw: str) -> str:
+    path = raw.replace("\\", "/")
+    return posixpath.normpath(path) if path else ""
+
+
+def _is_abs_path(path: str) -> bool:
+    return path.startswith("/") or (len(path) >= 3 and path[0].isalpha() and path[1:3] == ":/")
+
+
+def _match_change(target: str, changes: list[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Match a target path to a change without false suffix hits across sibling dirs."""
+    if not (target := _norm_path(target)):
+        return {}
+    t_abs = _is_abs_path(target)
+    entries = [
+        (
+            c,
+            [
+                p
+                for k in ("file", "movePath", "filePath", "relativePath")
+                if (p := _norm_path(as_str(c.get(k))))
+            ],
+        )
+        for c in changes
+    ]
+    for change, cands in entries:
+        if target in cands:
+            return change
+    for change, cands in entries:
+        for cand in cands:
+            if t_abs != _is_abs_path(cand):
+                abs_p, rel_p = (target, cand) if t_abs else (cand, target)
+                if abs_p.endswith(f"/{rel_p}"):
+                    return change
+    if "/" not in target:
+        hits = [c for c, cands in entries if any(p.rsplit("/", 1)[-1] == target for p in cands)]
+        if len(hits) == 1:
+            return hits[0]
+    return {}
 
 
 def _enrich_file_write(
@@ -132,8 +167,7 @@ def _enrich_file_write(
     if len(changes) == 1 and (single or tool not in ("patch", "apply_patch")):
         change = changes[0]
     elif changes:
-        target = str(fw.get("path") or "")
-        change = next((c for c in changes if _same_file(target, c)), {})
+        change = _match_change(str(fw.get("path") or ""), changes)
     patch = change.get("patch") or change.get("diff")
     if as_str(patch):
         fw["diff"] = patch
@@ -151,13 +185,6 @@ def _enrich_file_write(
             fw["operation"] = "edit"
         elif tool == "write" and isinstance(meta.get("exists"), bool):
             fw["operation"] = "edit" if meta["exists"] else "create"
-
-
-def _enrich_writes(canon: dict[str, Any], tool: str, meta: Mapping[str, Any]) -> None:
-    children = as_seq(as_mapping(canon.get("multi")).get("actions")) or [canon]
-    for child in children:
-        if isinstance(child, dict) and isinstance(child.get("file_write"), dict):
-            _enrich_file_write(child["file_write"], tool, meta, len(children) == 1)
 
 
 def subagent_id(
@@ -184,27 +211,17 @@ def _mcp_provenance(tool_name: str, meta: Mapping[str, Any]) -> dict[str, str] |
     return {"server_name": server, "tool_name": tool_name.removeprefix(prefix) or tool_name}
 
 
-_NESTED_MCP_RE = re.compile(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)$")
-
-
 def _nested_execute_mcp(tool: str, meta: Mapping[str, Any]) -> dict[str, str] | None:
     """Map one nested Code Mode MCP call recorded on an ``execute`` tool."""
     if tool != "execute":
         return None
     found: list[dict[str, str]] = []
     for call in as_seq(meta.get("toolCalls")):
-        name = as_str(as_mapping(call).get("tool"))
-        match = _NESTED_MCP_RE.match(name)
-        if match is None:
-            continue
-        server, tool_name = match.group(1), match.group(2)
-        if server == "tools":
-            nested = _NESTED_MCP_RE.match(tool_name)
-            if nested is None:
-                continue
-            server, tool_name = nested.group(1), nested.group(2)
-        if cleaned := clean_mcp_server_name(server):
-            found.append({"server_name": cleaned, "tool_name": tool_name})
+        name = as_str(as_mapping(call).get("tool")).removeprefix("tools.")
+        if (match := _NESTED_MCP_RE.match(name)) and (
+            cleaned := clean_mcp_server_name(match.group(1))
+        ):
+            found.append({"server_name": cleaned, "tool_name": match.group(2)})
     return found[0] if len(found) == 1 else None
 
 
@@ -253,11 +270,17 @@ def normalize_opencode_action(
         return None
     if nested := _nested_execute_mcp(tool, meta):
         canon["mcp"] = nested
-    _enrich_writes(canon, tool, meta)
-    if tool == "write" and isinstance(fw := canon.get("file_write"), dict):
-        verb = output_text.partition(" file successfully: ")[0]
-        if "operation" not in fw and verb in ("Created", "Wrote"):
-            fw["operation"] = "create" if verb == "Created" else "edit"
+    children = as_seq(as_mapping(canon.get("multi")).get("actions")) or [canon]
+    for child in children:
+        if isinstance(child, dict) and isinstance(child.get("file_write"), dict):
+            _enrich_file_write(child["file_write"], tool, meta, len(children) == 1)
+    if (
+        tool == "write"
+        and isinstance(fw := canon.get("file_write"), dict)
+        and "operation" not in fw
+        and (verb := _WRITE_RESULT_RE.match(output_text))
+    ):
+        fw["operation"] = "create" if verb.group(1) == "Created" else "edit"
     if "file_search" in canon and (m := _EXT_GLOB_RE.match(as_str(args.get("include")))):
         canon["file_search"]["file_extensions"] = [f".{m.group(1)}"]
     if "subagent" in canon and (child := subagent_id(args, meta, output_text, session_id)):

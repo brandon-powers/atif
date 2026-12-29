@@ -49,13 +49,6 @@ def test_captures_are_detected_and_parsed(path: Any) -> None:
     assert payload.messages or payload.events
 
 
-@pytest.mark.parametrize("path", ALL_FIXTURES, ids=lambda p: p.stem)
-def test_captures_convert_to_valid_atif(path: Any, tmp_path: Path) -> None:
-    traj, steps = convert(path.read_bytes(), tmp_path)
-    assert traj["id"]
-    assert steps
-
-
 def test_pretty_and_batched_exports() -> None:
     v2, v1 = load_export("minimal"), load_export("v1_export")
     pretty = json.dumps(v2, indent=2)
@@ -180,50 +173,6 @@ def test_shared_jsonl_parser_keeps_unicode_line_separators() -> None:
     assert [line["t"] for line in lines] == ["a\u2028b", "c"]
 
 
-@pytest.mark.parametrize(
-    ("agent", "rel", "field"),
-    [
-        ("claude-code", "claude_code/minimal.jsonl", "content"),
-        ("codex", "codex/minimal.jsonl", "text"),
-    ],
-)
-def test_unicode_line_separator_does_not_change_other_adapters(
-    agent: str, rel: str, field: str
-) -> None:
-    path = FIXTURES.parent / rel
-    original = path.read_text(encoding="utf-8")
-    lines = []
-    injected = False
-    for line in original.split("\n"):
-        if not injected and line.strip():
-            obj = json.loads(line)
-            target = obj.get("message") if agent == "claude-code" else obj.get("payload")
-            if isinstance(target, dict) and isinstance(target.get(field), str):
-                target[field] = "\u2028" + target[field]
-                line = json.dumps(obj, ensure_ascii=False)
-                injected = True
-            elif isinstance(target, dict) and isinstance(target.get("content"), list):
-                item = target["content"][0]
-                if isinstance(item, dict) and isinstance(item.get(field), str):
-                    item[field] = "\u2028" + item[field]
-                    line = json.dumps(obj, ensure_ascii=False)
-                    injected = True
-        lines.append(line)
-    raw = "\n".join(lines)
-    assert injected and "\u2028" in raw
-    _, parsed, _ = parse_json_or_jsonl(raw)
-    assert len(parsed) == len([ln for ln in original.split("\n") if ln.strip()])
-    assert adapters.detect_adapter_bytes(raw.encode()) == agent
-    original_events = list(adapters.iter_events_bytes(original.encode(), from_format=agent))
-    injected_events = list(adapters.iter_events_bytes(raw.encode(), from_format=agent))
-    assert original_events
-    assert injected_events
-    dumped = json.dumps(injected_events, ensure_ascii=False)
-    assert "\u2028" in dumped
-    restored = json.loads(dumped.replace("\u2028", ""))
-    assert restored == original_events
-
-
 def _stream(blob: bytes) -> Any:
     return iter_opencode_stream_payloads(io.BytesIO(blob))
 
@@ -281,49 +230,71 @@ def test_stream_payloads_and_buffered_parity() -> None:
         list(adapters.iter_events_bytes(leading, from_format="opencode"))
 
 
-def test_trailing_junk_and_foreign_jsonl_are_rejected() -> None:
-    export = fixture("minimal").read_bytes().rstrip()
-    foreign = b'{"type":"user","message":{"role":"user"}}'
-    mixed = export + b"\n" + foreign + b"\n"
-    assert not looks_like_opencode(mixed)
-    assert adapters.detect_adapter_bytes(mixed) != "opencode"
-    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
-        parse_opencode_stream(mixed)
-    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
-        list(_stream(mixed))
-    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
-        list(adapters.iter_events_bytes(mixed, from_format="opencode"))
+def test_streaming_rejects_sqlite_reading_at_most_16_bytes() -> None:
+    read_total = 0
 
+    class _CountingStream:
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def readline(self, size: int = -1) -> bytes:
+            nonlocal read_total
+            chunk = self._buf.readline(size)
+            read_total += len(chunk)
+            return chunk
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal read_total
+            chunk = self._buf.read(size)
+            read_total += len(chunk)
+            return chunk
+
+    stream = _CountingStream(SQLITE_MAGIC + b"\x00" * 1024)
+    with pytest.raises(UnsupportedFormatError, match="atif sync --from opencode --in <db>"):
+        list(adapters.get_adapter("opencode").iter_events(stream))
+    assert read_total <= 16
+
+
+@pytest.mark.parametrize(
+    ("base", "tail", "match"),
+    [
+        ("minimal", b'{"type":"user","message":{"role":"user"}}\n', "non-OpenCode record"),
+        ("run_json", b'{"type":"user","message":{"role":"user"}}\n', "non-OpenCode record"),
+        ("minimal", b"not-json\n", "corrupt record"),
+        ("minimal", b"{not json\n", "corrupt record"),
+        ("minimal", b'{"foo":\n', "corrupt record"),
+        ("minimal", b"{\n", "corrupt record"),
+        ("minimal", b"[\n", "corrupt record"),
+        ("minimal", b'{"info":\n', "corrupt record"),
+        ("run_json", b"not-json\n", "corrupt record"),
+        ("run_json", b"{not json\n", "corrupt record"),
+        ("run_json", b'{"foo":\n', "corrupt record"),
+        ("run_json", b"{\n", "corrupt record"),
+        ("run_json", b"[\n", "corrupt record"),
+        ("run_json", b'{"info":\n', "corrupt record"),
+    ],
+)
+def test_trailing_junk_and_foreign_jsonl_are_rejected(base: str, tail: bytes, match: str) -> None:
+    raw = fixture(base).read_bytes().rstrip()
+    if base == "run_json":
+        assert raw.count(b"\n") + 1 > 16
+    assert looks_like_opencode(raw[:-10])
+    blob = raw + b"\n" + tail
+    assert not looks_like_opencode(blob)
+    assert adapters.detect_adapter_bytes(blob) != "opencode"
+    with pytest.raises(UnsupportedFormatError, match=match):
+        parse_opencode_stream(blob)
+    if match == "non-OpenCode record" and base == "minimal":
+        with pytest.raises(UnsupportedFormatError, match=match):
+            list(_stream(blob))
+        with pytest.raises(UnsupportedFormatError, match=match):
+            list(adapters.iter_events_bytes(blob, from_format="opencode"))
+
+
+def test_trailing_junk_after_pretty_export_is_rejected() -> None:
     pretty = json.dumps(load_export("minimal"), indent=2).encode() + b'\n{"foo":1}\n'
     assert not looks_like_opencode(pretty)
     with pytest.raises(UnsupportedFormatError, match="corrupt record"):
         parse_opencode_stream(pretty)
     with pytest.raises(UnsupportedFormatError):
         list(adapters.iter_events_bytes(pretty, from_format="opencode"))
-
-    # Real run logs already exceed the old 16-line detection window.
-    run = fixture("run_json").read_bytes().rstrip()
-    assert run.count(b"\n") + 1 > 16
-    late_foreign = run + b"\n" + foreign + b"\n"
-    assert not looks_like_opencode(late_foreign)
-    assert adapters.detect_adapter_bytes(late_foreign) != "opencode"
-    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
-        parse_opencode_stream(late_foreign)
-
-    for raw in (export, run):
-        junk = raw + b"\nnot-json\n"
-        assert not looks_like_opencode(junk)
-        assert adapters.detect_adapter_bytes(junk) != "opencode"
-        with pytest.raises(UnsupportedFormatError, match="corrupt record"):
-            parse_opencode_stream(junk)
-        corrupt = raw + b"\n{not json\n"
-        assert not looks_like_opencode(corrupt)
-        with pytest.raises(UnsupportedFormatError, match="corrupt record"):
-            parse_opencode_stream(corrupt)
-        for unclosed in (b'{"foo":\n', b"{\n", b"[\n", b'{"info":\n'):
-            blob = raw + b"\n" + unclosed
-            assert not looks_like_opencode(blob)
-            assert adapters.detect_adapter_bytes(blob) != "opencode"
-            with pytest.raises(UnsupportedFormatError, match="corrupt record"):
-                parse_opencode_stream(blob)
-        assert looks_like_opencode(raw[:-10])

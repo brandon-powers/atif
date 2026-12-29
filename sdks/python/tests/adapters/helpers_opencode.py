@@ -13,21 +13,7 @@
 # limitations under the License.
 
 
-"""Helpers for OpenCode adapter tests.
-
-Fixtures under ``fixtures/opencode`` are OpenCode sessions. Top-level JSONL files are the
-sibling-style core set. Extra scenario captures and SQL dumps live in ``captures/``.
-``fixture()`` looks up a stem in the top-level directory first, then ``captures/``.
-``PROVENANCE.txt`` lists every file, its origin, and the named tests that cover it.
-Most sessions were recaptured with OpenCode's built-in models on 1.19.6, 2.0.0, and 2.6.7.
-The ``.sql`` files hold the session tables of those databases. A few fixtures remain from
-the earlier scripted-model captures where a real run did not produce the needed state: the
-1.2.0 legacy session, 2.0.0 compaction, and the V1 error export. A failed V2 compaction
-is a constructed edit of a captured session. ``captures/mac_v2_location.jsonl`` is the
-macOS location-switch capture; other macOS sessions repeated fixtures already stored
-here. Local paths in the captures are placeholders.
-Recapture a file only when OpenCode's stored shape changes, and review the golden afterward.
-"""
+"""Helpers for OpenCode adapter tests (see ``fixtures/opencode/PROVENANCE.txt``)."""
 
 from __future__ import annotations
 

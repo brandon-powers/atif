@@ -323,3 +323,27 @@ def test_subagent_and_mcp_identity() -> None:
         assert sub["trajectory_id"] == "ses_kid"
     mcp = _canon("my_srv_get", {}, metadata={"mcpApp": {"server": "my.srv"}})
     assert mcp == {"type": "mcp_tool", "mcp": {"server_name": "my.srv", "tool_name": "get"}}
+
+
+def test_match_change_and_write_result_regression() -> None:
+    patch = "*** Begin Patch\n*** Update File: src/b.py\n@@\n-x\n+y\n*** End Patch"
+    files = [
+        {"file": "test/b.py", "patch": "p_test", "additions": 1, "deletions": 0},
+        {"file": "src/b.py", "patch": "p_src", "additions": 2, "deletions": 1},
+    ]
+    fw = _canon("patch", {"patchText": patch}, metadata={"files": files})["file_write"]
+    assert (fw["diff"], fw["lines_added"]) == ("p_src", 2)
+    no_match = [
+        {"file": "test/b.py", "patch": "p_test", "additions": 1, "deletions": 0},
+        {"file": "other.py", "patch": "p_other", "additions": 1, "deletions": 0},
+    ]
+    other = _canon("patch", {"patchText": patch}, metadata={"files": no_match})["file_write"]
+    assert other["diff"] == "@@\n-x\n+y"
+    wrote = _canon(
+        "write", {"path": "a.py", "content": "x"}, output_text="Wrote file successfully."
+    )
+    assert wrote["file_write"]["operation"] == "edit"
+    created = _canon(
+        "write", {"path": "a.py", "content": "x"}, output_text="Created file successfully."
+    )
+    assert created["file_write"]["operation"] == "create"
