@@ -191,6 +191,20 @@ def test_v2_compaction_variants(tmp_path: Path) -> None:
     assert steps[3]["stop_reason"] == "cancelled"
     assert "boundary" not in steps[3]["compaction"]
 
+    data = load_export("compaction")
+    index = next(i for i, m in enumerate(data["messages"]) if m["type"] == "compaction")
+    data["messages"] = data["messages"][: index + 1]
+    data["messages"][-1].update(
+        status="failed", error={"type": "aborted", "message": "Interrupted"}
+    )
+    data["messages"][-1].pop("summary", None)
+    data["info"].pop("outcome", None)
+    data["info"]["time"].pop("idle", None)
+    data["info"]["time"].pop("busy", None)
+    traj, steps = convert(data, tmp_path)
+    assert steps[-1]["stop_reason"] == "cancelled"
+    assert (traj["status"], traj["error"]["message"]) == ("cancelled", "Interrupted")
+
 
 def test_v1_rich_session(tmp_path: Path) -> None:
     traj, steps = convert("v1_export", tmp_path)

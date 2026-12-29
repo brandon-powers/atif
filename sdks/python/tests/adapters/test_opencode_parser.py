@@ -110,6 +110,7 @@ def test_sqlite_bytes_explain_sync() -> None:
         "[]",
         "{}",
         '{"info": {"id": "x"}, "messages": []}',
+        '{"info": {"id": "session-foo"}, "messages": []}',
         '{"info": {"id": "x"}, "messages": [{"type": "user"}]}',
         '{"type": "step_start", "timestamp": 1, "sessionID": "ses_a", "part": {"type": []}}',
         '{"type": "error", "timestamp": 1, "sessionID": "ses_a", "error": "x"}',
@@ -132,6 +133,14 @@ def test_is_opencode_export_guard() -> None:
     assert not is_opencode_export({**v2, "schema_version": "ATIF-v1.7"})
     assert not is_opencode_export(
         {"info": {}, "messages": [{"id": "x", "type": "user", "time": {}}]}
+    )
+    assert not is_opencode_export({"info": {"id": "session-foo"}, "messages": []})
+    assert not is_opencode_export({"info": {"id": "ses"}, "messages": []})
+    assert is_opencode_export(
+        {
+            "info": {"id": "ses_x", "time": {"created": 1}, "location": {"directory": "/"}},
+            "messages": [],
+        }
     )
     assert not is_opencode_export(["nope"])
     for name in ("claude-code", "antigravity-cli"):

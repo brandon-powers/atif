@@ -109,7 +109,7 @@ def _is_future_run_json(obj: Mapping[str, Any]) -> bool:
         isinstance(etype, str)
         and bool(etype)
         and isinstance(sid, str)
-        and sid.startswith("ses")
+        and sid.startswith("ses_")
         and "timestamp" in obj
     )
 

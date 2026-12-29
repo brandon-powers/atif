@@ -213,6 +213,8 @@ def _v2_compaction(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
         b.set_status("running")
     if status not in ("completed", "failed"):
         return
+    error = normalize_error_info(msg.get("error"))
+    failed = status == "failed"
     b.compaction(
         ts,
         manual=msg.get("reason") == "manual",
@@ -220,11 +222,13 @@ def _v2_compaction(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
         keep_id=as_str(as_mapping(msg.get("metadata")).get("keepID")),
         model=model_tuple(msg.get("model")),
         metrics=_metrics(b, msg),
-        error=normalize_error_info(msg.get("error")),
-        failed=status == "failed",
+        error=error,
+        failed=failed,
         recent=_text(msg.get("recent")),
         provider_window=as_mapping(msg.get("native")).get("messages") or msg.get("providerContext"),
     )
+    if failed:
+        b.record_error(error or {"message": "Compaction failed"})
 
 
 def _v2_notice(b: Builder, kind: str, msg: Mapping[str, Any], ts: str) -> None:

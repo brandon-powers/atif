@@ -270,7 +270,7 @@ def is_opencode_export(obj: Any) -> bool:
         return False
     time_obj = info.get("time")
     has_time = isinstance(time_obj, Mapping) and parse_iso_time(time_obj.get("created"))
-    if str(info.get("id") or "").startswith("ses") and (
+    if str(info.get("id") or "").startswith("ses_") and (
         not messages
         or (has_time and any(k in info for k in ("projectID", "directory", "location")))
     ):
