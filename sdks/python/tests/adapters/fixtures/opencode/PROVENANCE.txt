@@ -17,6 +17,6 @@ Real sessions:
 - captures/v2_0_error_run.jsonl: OpenCode 2.0.0
 - captures/v2_*.jsonl except v2_0_*: OpenCode 2.6.7
 - captures/v2_mcp.jsonl: OpenCode 2.6.7. The MCP call is stored inside the execute tool.
-- captures/*_db.sql: session tables from the matching real database
+- captures/*_db.sql: session tables from the matching real database (without cached models-dev catalog kv rows)
 
 Constructed tests edit a captured session for a retry, a running status, a user-started shell, and a reasoning signature. Those edits are not captures.

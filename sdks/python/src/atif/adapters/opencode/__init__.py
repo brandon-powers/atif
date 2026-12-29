@@ -37,6 +37,7 @@ from atif.adapters.streams import write_event_stream
 from .parser import looks_like_opencode
 from .store import (
     OpenCodeStoreSession,
+    _is_file,
     find_export_files,
     resolve_opencode_db_paths,
     resolved_locations,
@@ -108,21 +109,15 @@ class OpenCodeAdapter:
 
         @contextmanager
         def _ctx() -> Generator[StoreSession, None, None]:
+            loc = Path(location).expanduser() if location is not None else None
             dbs = resolve_opencode_db_paths(location, self.default_locations)
             files = find_export_files(location, self.info.format)
-            if (
-                location is not None
-                and Path(location).expanduser().is_file()
-                and not dbs
-                and not files
-            ):
-                raise ValueError(
-                    f"{Path(location).expanduser()} is not an OpenCode database or session export."
-                )
+            if loc is not None and _is_file(loc) and not dbs and not files:
+                raise ValueError(f"{loc} is not an OpenCode database or session export.")
             session = OpenCodeStoreSession(
                 dbs,
                 agent=self.info.format,
-                explicit=location is not None and dbs == [Path(location).expanduser()],
+                explicit=loc is not None and dbs == [loc],
                 files=files,
                 adapter=self,
             )

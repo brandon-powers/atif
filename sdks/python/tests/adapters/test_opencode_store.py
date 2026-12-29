@@ -205,6 +205,7 @@ def test_unreadable_and_readonly_directories(tmp_path: Path) -> None:
         assert len(adapters.discover_sessions("opencode")) == 1
         data.chmod(0)
         assert adapters.discover_sessions("opencode") == []
+        assert adapters.discover_sessions("opencode", location=db) == []
     finally:
         data.chmod(0o755)
 
