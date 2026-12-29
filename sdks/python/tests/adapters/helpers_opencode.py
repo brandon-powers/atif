@@ -19,9 +19,9 @@ Fixtures under ``fixtures/opencode`` are OpenCode sessions. Most were recaptured
 built-in models on 1.19.6, 2.0.0, and 2.6.7. The ``.sql`` files hold the session tables of those
 databases. ``PROVENANCE.txt`` records the version and model for each file. A few fixtures remain
 from the earlier scripted-model captures where a real run did not produce the needed state: the
-1.2.0 legacy session, V1 and 2.0.0 compaction, and the V1 error export. Local paths in the
-captures are placeholders. Recapture a file only when OpenCode's stored shape changes, and
-review the golden afterward.
+1.2.0 legacy session, V1 and 2.0.0 compaction, and the V1 error export. A failed V2 compaction
+is a constructed edit of a captured session. Local paths in the captures are placeholders.
+Recapture a file only when OpenCode's stored shape changes, and review the golden afterward.
 """
 
 from __future__ import annotations

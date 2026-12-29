@@ -31,6 +31,7 @@ CREATE TABLE `blob` (
           `data` blob NOT NULL,
           `time_created` integer NOT NULL
         );
+INSERT INTO blob VALUES('3fd6e6be528c182d768563a63b65ac5a70d022149a01eeeaaa30396d75f426e0', 'image/png', 73, 4, 4, X'89504e470d0a1a0a0000000d4948445200000004000000040802000000269309290000001049444154789c63f8cfc000470cc47100ae930ff1d05f239e0000000049454e44ae426082', 1798542013903);
 CREATE TABLE `session_message` (
           `id` text PRIMARY KEY,
           `session_id` text NOT NULL,

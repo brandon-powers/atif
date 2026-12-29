@@ -102,7 +102,8 @@ def test_media_db_matches_export(tmp_path: Path) -> None:
     assert [s["source"] for s in steps] == [s["source"] for s in exp_steps]
     assert [a["name"] for a in actions(steps)] == [a["name"] for a in actions(exp_steps)]
     image = next(c for c in steps[0]["content"] if c["type"] == "image")
-    assert image["source"]["digest"].startswith("urn:sha256:")
+    export_image = next(c for c in exp_steps[0]["content"] if c["type"] == "image")
+    assert image["source"]["uri"] == export_image["source"]["uri"]
 
 
 def test_split_and_inline_content_are_merged(tmp_path: Path) -> None:
@@ -154,6 +155,11 @@ def test_media_refs_are_hydrated(tmp_path: Path) -> None:
         ((_, steps),) = _load(db, tmp_path).values()
         return [steps[0]["content"][-1]["source"], actions(steps)[0]["output"][-1]["source"]]
 
+    want = f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
+    assert all(m.get("uri") == want for m in media())
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("DELETE FROM blob")
+        conn.commit()
     assert all(m.get("digest") == f"urn:sha256:{digest}" for m in media())
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(
@@ -162,7 +168,6 @@ def test_media_refs_are_hydrated(tmp_path: Path) -> None:
             (digest, len(PNG), PNG),
         )
         conn.commit()
-    want = f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
     assert all(m.get("uri") == want for m in media())
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("DELETE FROM blob")

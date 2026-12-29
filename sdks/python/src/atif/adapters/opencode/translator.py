@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import Any
 
 from atif.adapters._common._helpers import fallback_id, format_iso, parse_iso_time
+from atif.adapters._common.normalize import parse_non_negative_float
 
 from .actions import SHELL_TOOLS
 from .builder import AGENT_NAME, NO_MODEL, OPENCODE_EXT_NAMESPACE, Builder, Turn, location_dir
@@ -357,6 +358,28 @@ def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
             b.set_status("running")
         else:
             _settle(b, info.get("outcome"))
+    _attach_unattributed_cost(b)
+
+
+def _attach_unattributed_cost(b: Builder) -> None:
+    """Record session cost that OpenCode never attached to a message, such as title generation."""
+    session_cost = parse_non_negative_float(b.info.get("cost"))
+    if session_cost is None:
+        return
+    residual = round(session_cost - b.attributed_cost, 10)
+    if residual <= 1e-9:
+        return
+    ts = b.max_ts
+    b.header(ts)
+    b._copied = False
+    b.step(
+        "oc-title-cost",
+        ts,
+        "system",
+        [{"type": "text", "text": "Title generation"}],
+        metrics={"cost_usd": residual, "cost_source": "reported"},
+        extensions=b.extension(message_type="title"),
+    )
 
 
 def _v1_model(info: Mapping[str, Any]) -> tuple[str, str, str]:

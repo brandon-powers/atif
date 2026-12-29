@@ -142,9 +142,14 @@ def test_model_switch(name: str, tmp_path: Path) -> None:
 
 def test_fork_and_child_lineage(tmp_path: Path) -> None:
     fork_src = load_export("v2_fork")["info"]["fork"]
-    fork, _ = convert("v2_fork", tmp_path)
+    fork, steps = convert("v2_fork", tmp_path)
     assert (fork["parent_trajectory_id"], fork["parent_reason"]) == (fork_src["sessionID"], "fork")
     assert fork["extensions"]["ai.opencode"]["fork_boundary"] == fork_src["boundary"]
+    copied = [s for s in steps if s.get("original_trajectory_reason") == "fork"]
+    native = [s for s in steps if "original_trajectory_id" not in s]
+    assert copied and native
+    assert all(s["original_trajectory_id"] == fork_src["sessionID"] for s in copied)
+    assert copied[0]["source"] == "user" and native[-1]["source"] == "agent"
 
     for parent, child in (("rich_session", "v2_child"), ("v1_export", "v1_child")):
         both = [load_export(parent), load_export(child)]
@@ -176,6 +181,15 @@ def test_compaction(name: str, end: int, tmp_path: Path) -> None:
     assert comp["compaction"]["trigger"] == "limit"
     assert (comp["compaction"]["step_id_start"], comp["compaction"]["step_id_end"]) == (1, end)
     assert comp["metrics"]["cost_usd"] >= 0
+    if name == "v2_0_compaction":
+        source = load_export(name)
+        message_cost = sum(m.get("cost") or 0 for m in source["messages"])
+        title = next(
+            s
+            for s in steps
+            if s.get("extensions", {}).get("ai.opencode", {}).get("message_type") == "title"
+        )
+        assert title["metrics"]["cost_usd"] == pytest.approx(source["info"]["cost"] - message_cost)
     assert traj["agent"]["role"] == "build"
     assert traj["status"] == "completed"
 
@@ -608,6 +622,12 @@ def test_v2_mcp_call_through_execute_is_preserved(tmp_path: Path) -> None:
     _, steps = convert("v2_mcp", tmp_path)
     outputs = [json.dumps(a.get("output")) for a in actions(steps)]
     assert any("echo:hello-mcp" in text for text in outputs)
+    execute = [a for a in actions(steps) if a["name"] == "execute"]
+    nested_mcp = next(a for a in execute if "tools.demo.echo" in a["arguments"]["code"])
+    assert nested_mcp["canonical"]["type"] == "script_exec"
+    assert nested_mcp["canonical"]["mcp"] == {"server_name": "demo", "tool_name": "echo"}
+    search = next(a for a in execute if "search(" in a["arguments"]["code"])
+    assert "mcp" not in search["canonical"]
 
 
 def test_captured_mcp_call_is_preserved(tmp_path: Path) -> None:
@@ -615,6 +635,7 @@ def test_captured_mcp_call_is_preserved(tmp_path: Path) -> None:
     (action,) = [a for a in actions(steps) if a["name"] == "demo_echo"]
     assert action["arguments"] == {"text": "hello-mcp"}
     assert "echo:hello-mcp" in json.dumps(action.get("output"))
+    assert "mcp" not in action.get("canonical", {})
 
 
 def test_captured_question_is_cancelled(tmp_path: Path) -> None:

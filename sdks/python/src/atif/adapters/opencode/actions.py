@@ -185,6 +185,30 @@ def _mcp_provenance(tool_name: str, meta: Mapping[str, Any]) -> dict[str, str] |
     return {"server_name": server, "tool_name": tool_name.removeprefix(prefix) or tool_name}
 
 
+_NESTED_MCP_RE = re.compile(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)$")
+
+
+def _nested_execute_mcp(tool: str, meta: Mapping[str, Any]) -> dict[str, str] | None:
+    """Map one nested Code Mode MCP call recorded on an ``execute`` tool."""
+    if tool != "execute":
+        return None
+    found: list[dict[str, str]] = []
+    for call in as_seq(meta.get("toolCalls")):
+        name = as_str(as_mapping(call).get("tool"))
+        match = _NESTED_MCP_RE.match(name)
+        if match is None:
+            continue
+        server, tool_name = match.group(1), match.group(2)
+        if server == "tools":
+            nested = _NESTED_MCP_RE.match(tool_name)
+            if nested is None:
+                continue
+            server, tool_name = nested.group(1), nested.group(2)
+        if cleaned := clean_mcp_server_name(server):
+            found.append({"server_name": cleaned, "tool_name": tool_name})
+    return found[0] if len(found) == 1 else None
+
+
 def normalize_opencode_action(
     tool_name: str,
     arguments: Mapping[str, Any] | None,
@@ -228,6 +252,8 @@ def normalize_opencode_action(
     )
     if canon is None:
         return None
+    if nested := _nested_execute_mcp(tool, meta):
+        canon["mcp"] = nested
     _enrich_writes(canon, tool, meta)
     if tool == "write" and isinstance(fw := canon.get("file_write"), dict):
         verb = output_text.partition(" file successfully: ")[0]

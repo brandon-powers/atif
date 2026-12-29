@@ -17,11 +17,12 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from atif.adapters._common.events import make_atif_event
-from atif.adapters._common.normalize import parse_tool_args
+from atif.adapters._common.normalize import parse_non_negative_float, parse_tool_args
 
 from .actions import SHELL_TOOLS, normalize_opencode_action
 from .norm import (
@@ -54,6 +55,7 @@ NO_MODEL: Model = ("", "", "")
 _BACKGROUND_TOOLS = frozenset(
     {"execute", "generate_image", "generate_video", "experimental_image_generate"}
 )
+_FORK_COPY_ID = re.compile(r"^msg_.+_\d+$")
 
 
 def _detached_task(tool: str, meta: Mapping[str, Any], canon: Mapping[str, Any] | None) -> str:
@@ -161,6 +163,11 @@ class Builder:
         self._message_start: dict[str, int] = {}
         self.status: str | None = None
         self.error: dict[str, Any] | None = None
+        self._copied = False
+        self.attributed_cost = 0.0
+        fork = as_mapping(info.get("fork"))
+        self._fork_origin = as_str(fork.get("sessionID"))
+        self._fork_created = iso_time(as_mapping(info.get("time")).get("created"))
 
     def observe(self, raw: Any) -> str:
         if ts := iso_time(raw):
@@ -181,6 +188,9 @@ class Builder:
         self.events.append(rec)
         if "step" in payload:
             self._window.append(event_id)
+            metrics = as_mapping(payload["step"].get("metrics"))
+            if (cost := parse_non_negative_float(metrics.get("cost_usd"))) is not None:
+                self.attributed_cost += cost
 
     def header(self, ts: str) -> None:
         if self.events:
@@ -228,8 +238,21 @@ class Builder:
 
     def begin_message(self, message_id: str, ts: str) -> None:
         self.header(ts)
+        self._copied = self._is_copied_fork_message(message_id, ts)
         if message_id:
             self._message_start[message_id] = len(self._window)
+
+    def _is_copied_fork_message(self, message_id: str, ts: str) -> bool:
+        if not self._fork_origin or self._fork_origin == self.trajectory_id:
+            return False
+        if message_id and _FORK_COPY_ID.match(message_id):
+            return True
+        return bool(ts and self._fork_created and ts < self._fork_created)
+
+    def _stamp_copied(self, body: dict[str, Any]) -> None:
+        if self._copied and self._fork_origin:
+            body["original_trajectory_id"] = self._fork_origin
+            body["original_trajectory_reason"] = "fork"
 
     def set_context(self, *, model: Model = NO_MODEL, role: str = "", cwd: str = "") -> None:
         """Track the active model, agent, and working directory."""
@@ -259,6 +282,7 @@ class Builder:
         if ts:
             body["start_time"] = body["end_time"] = ts
         body.update({k: v for k, v in extra.items() if v})
+        self._stamp_copied(body)
         self.emit(prefix, ts, step=body)
 
     def extension(self, **data: Any) -> dict[str, Any]:
@@ -387,6 +411,7 @@ class Builder:
         )[OPENCODE_EXT_NAMESPACE]
         if ext:
             body["extensions"] = {OPENCODE_EXT_NAMESPACE: ext}
+        self._stamp_copied(body)
         self.emit(
             "oc-agent",
             turn.ts,
