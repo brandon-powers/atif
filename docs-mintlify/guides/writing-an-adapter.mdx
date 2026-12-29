@@ -34,19 +34,8 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
 
 <Note>
-  **OpenCode sessions:** `atif convert` reads `opencode session export` JSON (v1: `opencode export`) and `opencode run --format json` logs. Use `atif sync --from opencode --in <opencode.db> --out <dir>` for a database elsewhere, or point `$OPENCODE_DB` at it before `atif convert --from opencode --session <id>`. Pre-1.2 installs keep sessions under `storage/session`, `storage/message`, and `storage/part`; sync that data directory or convert a `storage/session/<project>/<session>.json` file from the tree. SQLite may create empty `-wal` and `-shm` files beside a database it reads; the database contents are not changed.
+  **OpenCode:** usage, CLI flows, the compatibility matrix, and verification live in `sdks/python/src/atif/adapters/opencode/README.md`.
 </Note>
-
-**OpenCode compatibility**
-
-| Input | pre-1.2 | 1.2–1.x | 2.0 | later 2.x |
-| :--- | :--- | :--- | :--- | :--- |
-| JSON-folder `storage/session`, `storage/message`, `storage/part` | supported | supported when the tree is still present; default discovery prefers `opencode.db` when both exist | same as 1.2–1.x | same as 1.2–1.x |
-| SQLite `opencode.db` | unsupported (no database) | supported (`session` / `message` / `part`) | supported (`session_v2` / `session_message` / `session_part`, leftover V1 rows) | supported |
-| Session export JSON | supported (V1 `{info, messages}` with `parts`) | supported (V1) | supported (V2 typed messages) | supported (V2) |
-| `run --format json` logs | supported | supported | supported | supported |
-| Stream convert of a raw `.db` file | unsupported | unsupported (`atif sync`) | unsupported (`atif sync`) | unsupported (`atif sync`) |
-| Older `project/<slug>/storage/session/{info,message,part}` layout | unsupported | unsupported | unsupported | unsupported |
 
 <Note>
   **Live OTLP HTTP receivers & durable staging:** `OtelAdapter` targets finite exported OTLP files and payloads. For live HTTP ingestion of split, out-of-order `/v1/traces` and `/v1/logs` batches, import from `atif.adapters.otel`: `OtlpBuffer`, `OtlpLimits`, and `OtlpLimitError` (for example, to map oversized requests to HTTP `413`), or the staged `extract_otel_span_records`, `extract_otel_log_records`, and `reconstruct_otlp_requests_from_staged` helpers for durable cross-request correlation.
