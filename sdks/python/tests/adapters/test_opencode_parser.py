@@ -37,6 +37,7 @@ from atif.errors import UnsupportedFormatError
 
 from .helpers_opencode import CAPTURES, FIXTURES, convert, encode, fixture, load_export, load_run
 
+# Top-level core fixtures plus extra scenario captures. SQL dumps are store inputs.
 ALL_FIXTURES = sorted([*FIXTURES.glob("*.jsonl"), *CAPTURES.glob("*.jsonl")])
 ALL_FIXTURES = [p for p in ALL_FIXTURES if ".expected." not in p.name]
 

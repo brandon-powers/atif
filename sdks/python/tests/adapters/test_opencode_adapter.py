@@ -15,9 +15,21 @@
 
 """Behavior of the OpenCode adapter on captured sessions.
 
+Fixture stems, origins, and named coverage are listed in
+``fixtures/opencode/PROVENANCE.txt``. ``captures/v1_error.jsonl`` is covered by
+the parser, convert, and golden sweeps only.
+
 Several tests edit a captured session to cover a shape the real run did not
-produce, including a retry, a running status, and a user-started shell. Those
-edited inputs are marked in the test body by the fields they change.
+produce: ``test_v2_compaction_variants``, ``test_v1_user_initiated_shell_and_subtask``,
+``test_v1_retry_and_error_after_finish``, ``test_v1_background_task_result``,
+``test_running_v2_session_ignores_stale_outcome``, ``test_interrupted_v2_session_keeps_error``,
+``test_v2_location_variant_and_reasoning``, ``test_v2_shell_message_and_skill``,
+``test_run_json_retry_and_ordering``, ``test_run_json_fresh_retry_and_partial_text``,
+``test_v1_run_json_error_before_cleanup_and_synthetic``, ``test_run_json_standalone_error``,
+``test_model_patch_without_provider_keeps_previous_model``, ``test_duplicate_call_ids_are_scoped``,
+``test_v2_switch_markers_and_provider_tools``, ``test_v1_compaction_outcomes_and_retry_part``,
+and ``test_run_json_background_wait_and_late_error``. Those edited inputs are also
+marked in the test body by the fields they change.
 """
 
 from __future__ import annotations
