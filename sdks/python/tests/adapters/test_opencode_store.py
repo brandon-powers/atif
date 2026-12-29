@@ -99,8 +99,7 @@ def test_media_db_matches_export(tmp_path: Path) -> None:
     ((traj, steps),) = _load(db, tmp_path).values()
     exp_traj, exp_steps = convert("v2_media", tmp_path)
     assert traj["id"] == exp_traj["id"]
-    assert [s["source"] for s in steps] == [s["source"] for s in exp_steps]
-    assert [a["name"] for a in actions(steps)] == [a["name"] for a in actions(exp_steps)]
+    assert steps == exp_steps
     image = next(c for c in steps[0]["content"] if c["type"] == "image")
     export_image = next(c for c in exp_steps[0]["content"] if c["type"] == "image")
     assert image["source"]["uri"] == export_image["source"]["uri"]
@@ -209,7 +208,8 @@ def test_unreadable_and_readonly_directories(tmp_path: Path) -> None:
     try:
         assert len(adapters.discover_sessions("opencode")) == 1
         data.chmod(0)
-        assert adapters.discover_sessions("opencode") == []
+        with pytest.warns(RuntimeWarning, match="Unable to read OpenCode data directory"):
+            assert adapters.discover_sessions("opencode") == []
         assert adapters.discover_sessions("opencode", location=db) == []
     finally:
         data.chmod(0o755)
@@ -240,6 +240,11 @@ def test_unrelated_inputs_do_not_break_discovery(tmp_path: Path) -> None:
     broken.write_bytes(make_db(tmp_path / "ok.db", "v2_media_db").read_bytes()[:100])
     with pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"):
         adapters.discover_sessions("opencode", location=broken)
+    mixed = tmp_path / "mixed"
+    make_db(mixed / "opencode.db", "v2_media_db")
+    (mixed / "opencode-broken.db").write_bytes(broken.read_bytes())
+    with pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"):
+        adapters.discover_sessions("opencode", location=mixed)
     with pytest.warns(RuntimeWarning, match="Skipping opencode store during unscoped discovery"):
         assert adapters.discover_sessions(location=broken) == []
     notes = tmp_path / "notes.json"
@@ -251,6 +256,19 @@ def test_unrelated_inputs_do_not_break_discovery(tmp_path: Path) -> None:
     export = tmp_path / "session.json"
     shutil.copy(fixture("minimal"), export)
     assert adapters.discover_sessions("opencode", location=export)
+
+
+def test_unscoped_discovery_does_not_swallow_unrelated_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = make_db(tmp_path / "opencode.db", "v2_media_db")
+
+    def boom(self: OpenCodeStoreSession) -> list[Any]:
+        raise ValueError("unrelated store failure")
+
+    monkeypatch.setattr(OpenCodeStoreSession, "discover", boom)
+    with pytest.raises(ValueError, match="unrelated store failure"):
+        adapters.discover_sessions(location=db)
 
 
 def test_sessions_without_steps_are_hidden(tmp_path: Path) -> None:
@@ -396,8 +414,10 @@ def test_db_fork_and_share_fields(tmp_path: Path) -> None:
         """UPDATE session_v2 SET fork_session_id = 'ses_src',
            fork_boundary = '{"type":"through","messageID":"msg_x"}'""",
     )
-    ((traj, _),) = _load(fork, tmp_path).values()
+    ((traj, steps),) = _load(fork, tmp_path).values()
     assert traj["parent_trajectory_id"] == "ses_src"
+    assert traj["parent_reason"] == "fork"
+    assert all(step.get("original_trajectory_reason") != "fork" for step in steps)
     shared = make_db(tmp_path / "s.db", "v1_rich_db", "UPDATE session SET share_url = 'https://s'")
     trajs = [t for t, _ in _load(shared, tmp_path).values()]
     assert trajs[0]["extensions"]["ai.opencode"]["share_url"] == "https://s"

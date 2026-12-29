@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Translate OpenCode sessions into ATIF-E events."""
 
 from __future__ import annotations
@@ -513,6 +512,7 @@ def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
             finish=reason,
             error=error,
             metrics=metrics,
+            response_id=_v1_step_start_id(parts),
         )
         if b.status is None and (not end_ts or reason == "tool-calls"):
             b.set_status("running")
@@ -533,6 +533,14 @@ def _compaction_part(parts: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | 
     return next((p for p in parts if p.get("type") == "compaction"), None)
 
 
+def _v1_step_start_id(parts: Sequence[Mapping[str, Any]]) -> str:
+    """Return the first V1 ``step-start`` bracket id, the OpenCode inference bracket."""
+    for part in parts:
+        if part.get("type") == "step-start" and (pid := as_str(part.get("id"))):
+            return pid
+    return ""
+
+
 @dataclass
 class _RunMessage:
     id: str
@@ -543,6 +551,7 @@ class _RunMessage:
     error: dict[str, Any] | None = None
     retries: int = 0
     starts: int = 0
+    start_id: str = ""
     synthetic: bool = False
 
     def finish_failed(self) -> bool:
@@ -586,6 +595,13 @@ def _run_error(b: Builder, ts: str, err: dict[str, Any]) -> None:
 
 def _translate_run(b: Builder, events: Sequence[Mapping[str, Any]]) -> None:
     """Group run events by message, since parts of one message can arrive late."""
+    # Real V1 tool parts use ``callID`` and a ``prt_`` id. V2 tool parts use ``partID``.
+    # A tool-less run log does not expose that split, so those runs keep the message id.
+    v1_run = any(
+        as_str(part.get("callID")) and as_str(part.get("id")).startswith("prt_")
+        for ev in events
+        if (part := as_mapping(ev.get("part")))
+    )
     messages: dict[str, _RunMessage] = {}
     current: _RunMessage | None = None
     retrying: _RunMessage | None = None
@@ -623,6 +639,8 @@ def _translate_run(b: Builder, events: Sequence[Mapping[str, Any]]) -> None:
         msg.end = later_time(msg.end, ts)
         if kind == "step_start":
             msg.starts += 1
+            if v1_run and not msg.start_id and (pid := as_str(part.get("id"))):
+                msg.start_id = pid
         elif kind == "step_finish":
             msg.finish = part
         else:
@@ -665,7 +683,13 @@ def _emit_run_message(b: Builder, msg: _RunMessage) -> None:
         retry_count=max(msg.retries, msg.starts - 1),
     )
     b.agent_step(
-        turn, message_id=msg.id, end_ts=msg.end, finish=reason, error=msg.error, metrics=metrics
+        turn,
+        message_id=msg.id,
+        end_ts=msg.end,
+        finish=reason,
+        error=msg.error,
+        metrics=metrics,
+        response_id=msg.start_id,
     )
     if b.status is None and (not settled or reason == "tool-calls"):
         b.set_status("running")

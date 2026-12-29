@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """ATIF-E event builder for OpenCode sessions."""
 
 from __future__ import annotations
@@ -384,6 +383,7 @@ class Builder:
         error: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         snapshot: Mapping[str, Any] | None = None,
+        response_id: str = "",
     ) -> None:
         stop = normalize_stop_reason(finish, error, has_tools=bool(turn.actions))
         if not (turn.content or error or metrics or stop):
@@ -419,7 +419,7 @@ class Builder:
         self.emit(
             "oc-agent",
             turn.ts,
-            response_id=message_id or f"oc-turn-{len(self.events) + 1}",
+            response_id=response_id or message_id or f"oc-turn-{len(self.events) + 1}",
             step=body,
         )
         self.finish_tools(turn.results)
@@ -445,8 +445,8 @@ class Builder:
         if model[0]:
             extra["model"] = model_meta(model)
         if failed:
-            extra["error"] = error
-            extra["stop_reason"] = error_stop_reason(error)
+            extra["error"] = error or {"message": "Compaction failed"}
+            extra["stop_reason"] = error_stop_reason(extra["error"])
         else:
             # Steps from ``keep_id`` onward survive the compaction verbatim.
             cut = self._message_start.get(keep_id, len(self._window))

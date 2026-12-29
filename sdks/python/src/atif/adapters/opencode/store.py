@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Read-only access to OpenCode's SQLite session store."""
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from typing import Any
 
 from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.discovery import make_file_session_ref, walk_session_files
-from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef
+from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef, StoreOpenError
 
 from .norm import MEDIA_REF_RE, as_seq, as_str
 from .parser import SQLITE_MAGIC, OpenCodeSessionPayload, load_json, looks_like_opencode
@@ -59,7 +58,7 @@ def _open(db: Path, flags: str) -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-    except BaseException:
+    except Exception:
         conn.close()
         raise
     return conn
@@ -112,7 +111,7 @@ def _is_sqlite(path: Path) -> bool:
         return False
 
 
-def _is_file(path: Path) -> bool:
+def is_file(path: Path) -> bool:
     try:
         return path.is_file()
     except OSError:
@@ -120,9 +119,17 @@ def _is_file(path: Path) -> bool:
 
 
 def _listdir(directory: Path) -> list[Path]:
-    with suppress(OSError):
+    try:
         return sorted(directory.iterdir())
-    return []
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        warnings.warn(
+            f"Unable to read OpenCode data directory {directory}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
 
 
 def default_data_dirs(default_locations: Sequence[str]) -> list[Path]:
@@ -148,8 +155,12 @@ def resolve_opencode_db_paths(
     """Resolve existing OpenCode SQLite files the way OpenCode's ``databasePath`` does."""
     if location is not None:
         loc = Path(location).expanduser()
+        try:
+            is_dir = loc.is_dir()
+        except OSError:
+            is_dir = False
         candidates = (
-            [loc] if _is_file(loc) else [p for p in _listdir(loc) if p.suffix in (".db", ".sqlite")]
+            [p for p in _listdir(loc) if p.suffix in (".db", ".sqlite")] if is_dir else [loc]
         )
     elif env_db := os.environ.get("OPENCODE_DB", "").strip():
         if env_db == ":memory:" or not default_locations:
@@ -165,7 +176,7 @@ def resolve_opencode_db_paths(
         ]
     seen: dict[str, Path] = {}
     for path in candidates:
-        if _is_file(path) and _is_sqlite(path):
+        if is_file(path) and _is_sqlite(path):
             seen.setdefault(os.path.realpath(path), path)
     return list(seen.values())
 
@@ -176,7 +187,7 @@ def find_export_files(location: PathLike | None, agent: str) -> list[SessionRef]
         return []
     loc = Path(location).expanduser()
     refs: list[SessionRef] = []
-    if _is_file(loc):
+    if is_file(loc):
         with suppress(OSError):
             refs.append(make_file_session_ref(agent, loc, loc.stat()))
     else:
@@ -189,7 +200,7 @@ def find_export_files(location: PathLike | None, agent: str) -> list[SessionRef]
                 head = fh.read(65_536)
                 if len(head) == 65_536 and b"\n" not in head:
                     head += fh.readline(16 * 1024 * 1024)
-            if looks_like_opencode(head):
+            if looks_like_opencode(head, filename=str(ref.path)):
                 found.append(ref)
     return found
 
@@ -201,7 +212,7 @@ class _Database:
         try:
             rows = self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             self.tables = {r["name"] for r in rows}
-        except BaseException:
+        except Exception:
             self.conn.close()
             raise
         self.schemas = [s for s in (_V2, _V1) if {s.session, s.message} <= self.tables]
@@ -296,6 +307,9 @@ class _Database:
                 f"SELECT * FROM {schema.part} WHERE session_id = ? ORDER BY {order}", (sid,)
             ):
                 if part := _json(prow["data"]):
+                    # V1 dumps keep the bracket id on the row, not inside ``data``.
+                    if not is_v2 and not part.get("id") and prow["id"]:
+                        part["id"] = str(prow["id"])
                     parts[prow["message_id"]].append(part)
         messages: list[dict[str, Any]] = []
         order = "seq" if is_v2 else "time_created, id"
@@ -383,6 +397,16 @@ def _session_info(row: dict[str, Any], is_v2: bool) -> dict[str, Any]:
     else:
         fields |= {"slug": "slug", "version": "version", "directory": "directory", "path": "path"}
     info: dict[str, Any] = {key: str(row[col]) for col, key in fields.items() if row.get(col)}
+    if row.get("cost") is not None:
+        info["cost"] = row["cost"]
+    tokens = {
+        "input": row.get("tokens_input"),
+        "output": row.get("tokens_output"),
+        "reasoning": row.get("tokens_reasoning"),
+        "cache": {"read": row.get("tokens_cache_read"), "write": row.get("tokens_cache_write")},
+    }
+    if any(v is not None for v in (tokens["input"], tokens["output"], tokens["reasoning"])):
+        info["tokens"] = tokens
     if model := _json(row.get("model")):
         info["model"] = model
     if is_v2:
@@ -430,7 +454,7 @@ class OpenCodeStoreSession:
                 refs = self._db(key).discover(self._agent)
             except sqlite3.Error as exc:
                 if self._explicit:
-                    raise ValueError(
+                    raise StoreOpenError(
                         f"Failed to read OpenCode SQLite database {path}: {exc}"
                     ) from exc
                 continue
@@ -504,6 +528,7 @@ class OpenCodeStoreSession:
 __all__ = [
     "OpenCodeStoreSession",
     "find_export_files",
+    "is_file",
     "resolve_opencode_db_paths",
     "resolved_locations",
 ]

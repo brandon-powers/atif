@@ -30,6 +30,7 @@ from atif.adapters.protocol import (
     ConvertResult,
     EmitsFormat,
     PathLike,
+    StoreOpenError,
     StoreSession,
 )
 from atif.adapters.streams import write_event_stream
@@ -37,8 +38,8 @@ from atif.adapters.streams import write_event_stream
 from .parser import iter_opencode_stream_payloads, looks_like_opencode
 from .store import (
     OpenCodeStoreSession,
-    _is_file,
     find_export_files,
+    is_file,
     resolve_opencode_db_paths,
     resolved_locations,
 )
@@ -77,7 +78,7 @@ class OpenCodeAdapter:
 
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         """Return ``True`` if ``sample`` looks like an OpenCode export or JSON event stream."""
-        return looks_like_opencode(sample)
+        return looks_like_opencode(sample, filename=filename)
 
     def iter_events(
         self, stream: BinaryIO, *, options: ConvertOptions | None = None
@@ -123,12 +124,12 @@ class OpenCodeAdapter:
             loc = Path(location).expanduser() if location is not None else None
             dbs = resolve_opencode_db_paths(location, self.default_locations)
             files = find_export_files(location, self.info.format)
-            if loc is not None and _is_file(loc) and not dbs and not files:
-                raise ValueError(f"{loc} is not an OpenCode database or session export.")
+            if loc is not None and is_file(loc) and not dbs and not files:
+                raise StoreOpenError(f"{loc} is not an OpenCode database or session export.")
             session = OpenCodeStoreSession(
                 dbs,
                 agent=self.info.format,
-                explicit=loc is not None and dbs == [loc],
+                explicit=loc is not None,
                 files=files,
                 adapter=self,
             )

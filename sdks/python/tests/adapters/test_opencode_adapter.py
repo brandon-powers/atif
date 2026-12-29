@@ -225,10 +225,38 @@ def test_v2_compaction_variants(tmp_path: Path) -> None:
     assert steps[-1]["stop_reason"] == "cancelled"
     assert (traj["status"], traj["error"]["message"]) == ("cancelled", "Interrupted")
 
+    data = load_export("compaction")
+    index = next(i for i, m in enumerate(data["messages"]) if m["type"] == "compaction")
+    data["messages"] = data["messages"][: index + 1]
+    data["messages"][-1].update(status="failed")
+    data["messages"][-1].pop("summary", None)
+    data["messages"][-1].pop("error", None)
+    data["info"].pop("outcome", None)
+    data["info"]["time"].pop("idle", None)
+    data["info"]["time"].pop("busy", None)
+    traj, steps = convert(data, tmp_path)
+    assert steps[-1]["stop_reason"] == "errored"
+    assert steps[-1]["error"] == {"message": "Compaction failed"}
+    assert (traj["status"], traj["error"]["message"]) == ("failed", "Compaction failed")
+
 
 def test_v1_rich_session(tmp_path: Path) -> None:
+    source = load_export("v1_export")
+    first = next(m for m in source["messages"] if m["info"]["role"] == "assistant")
+    start_id = next(p["id"] for p in first["parts"] if p["type"] == "step-start")
+    events = list(
+        adapters.iter_events_bytes(fixture("v1_export").read_bytes(), from_format="opencode")
+    )
+    agent_ids = [
+        e["event"]["response_id"]
+        for e in events
+        if e["event"].get("step", {}).get("source") == "agent"
+    ]
+    assert agent_ids[0] == start_id
+    assert first["info"]["id"] not in agent_ids
     traj, steps = convert("v1_export", tmp_path)
     assert traj["agent"]["version"] == "1.19.6"
+    assert steps[2]["metrics"]["response_id"] == start_id
     assert [s["source"] for s in steps[:3]] == ["user", "system", "agent"]
     assert "Called the Read tool" in texts(steps[1])
     shells = [a for a in actions(steps) if a["name"] == "bash"]
@@ -511,6 +539,12 @@ def test_v1_run_json_error_before_cleanup_and_synthetic(tmp_path: Path) -> None:
 
     _, steps = convert("v1_run_json", tmp_path)
     assert steps and all(s["source"] == "agent" for s in steps)
+    start_ids = [
+        e["part"]["id"]
+        for e in load_run("v1_run_json")
+        if e.get("type") == "step_start" and "partID" not in e.get("part", {})
+    ]
+    assert [s["metrics"]["response_id"] for s in steps] == start_ids
 
 
 def test_run_json_standalone_error(tmp_path: Path) -> None:

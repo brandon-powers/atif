@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Format detection and parsing for OpenCode exports and ``run --format json`` logs."""
 
 from __future__ import annotations
@@ -115,9 +114,25 @@ def _is_future_run_json(obj: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_opencode_record(obj: Mapping[str, Any]) -> bool:
+    """Return ``True`` for an export, a known run event, or a future ``ses_`` run event."""
+    return is_opencode_export(obj) or _is_run_json(obj) or _is_future_run_json(obj)
+
+
 def _is_truncated_export(text: str) -> bool:
-    """Detect an export cut off by detection sampling by decoding only its ``info``."""
+    """Detect an export cut off by detection sampling by decoding only its ``info``.
+
+    A finished export followed by trailing junk is not truncated: the first value
+    decodes completely and leftover text remains. A cut sample fails that decode
+    and is accepted only from the export prefix.
+    """
     if not (match := _EXPORT_START_RE.match(text)):
+        return False
+    try:
+        first, first_end = _DECODER.raw_decode(text)
+    except (ValueError, RecursionError):
+        first, first_end = None, 0
+    if first is not None and text[first_end:].strip():
         return False
     try:
         info, end = _DECODER.raw_decode(text, match.end())
@@ -128,32 +143,68 @@ def _is_truncated_export(text: str) -> bool:
     )
 
 
+_CORRUPT_JSONL = "OpenCode JSONL contains a corrupt record."
+_FOREIGN_JSONL = "OpenCode JSONL contains a non-OpenCode record."
+
+
+def _json_object_line(text: str) -> dict[str, Any] | None:
+    """Decode one JSONL line. Empty lines are skipped; anything else must be an object."""
+    line = text.strip()
+    if not line:
+        return None
+    obj = load_json(line)
+    if not isinstance(obj, dict):
+        raise UnsupportedFormatError(_CORRUPT_JSONL)
+    return obj
+
+
 def _jsonl_objects(lines: Iterator[str] | Sequence[str]) -> list[dict[str, Any]]:
-    """Decode JSONL objects, rejecting a corrupt line after a valid record."""
-    out: list[dict[str, Any]] = []
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-        obj = load_json(line)
-        if isinstance(obj, dict):
-            out.append(obj)
-        elif out:
-            raise UnsupportedFormatError("OpenCode JSONL contains a corrupt record.")
-    return out
+    """Decode JSONL objects, rejecting a corrupt non-empty record."""
+    return [obj for raw in lines if (obj := _json_object_line(raw)) is not None]
 
 
 def _items(text: str) -> list[dict[str, Any]]:
+    if not text:
+        return []
     whole = load_json(text)
     if isinstance(whole, dict):
         return [whole]
     if isinstance(whole, list):
-        return [x for x in whole if isinstance(x, dict)]
+        if not all(isinstance(x, dict) for x in whole):
+            raise UnsupportedFormatError(_CORRUPT_JSONL)
+        return list(whole)
+    if not text.startswith(("{", "[")):
+        return []
     return _jsonl_objects(text.split("\n"))
 
 
-def looks_like_opencode(raw: str | bytes | bytearray) -> bool:
+def _looks_like_opencode_jsonl(lines: Sequence[str]) -> bool:
+    """Return ``True`` if sampled JSONL lines are OpenCode records."""
+    matched = False
+    for idx, line in enumerate(lines[:16]):
+        obj = load_json(line.strip())
+        if obj is None:
+            # Detection sampling can cut the final NDJSON line.
+            return matched and idx == len(lines) - 1
+        if not isinstance(obj, dict) or not _is_opencode_record(obj):
+            return False
+        if is_opencode_export(obj) or _is_run_json(obj):
+            matched = True
+    return matched
+
+
+def _filename_rejects_opencode(filename: str | None) -> bool:
+    """Reject names that are databases or ATIF documents, even if the sample looks similar."""
+    if not filename:
+        return False
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.endswith((".db", ".sqlite", ".sqlite3", ".atif.jsonl", ".atif-e.jsonl"))
+
+
+def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = None) -> bool:
     """Return ``True`` if ``raw`` is an OpenCode export or ``run --format json`` log."""
+    if _filename_rejects_opencode(filename):
+        return False
     text = _decode(raw)
     if not text.startswith(("{", "[")):
         return False
@@ -162,23 +213,13 @@ def looks_like_opencode(raw: str | bytes | bytearray) -> bool:
         return is_opencode_export(whole) or _is_run_json(whole)
     if isinstance(whole, list):
         return bool(whole) and all(is_opencode_export(x) for x in whole)
-    if _is_truncated_export(text):
-        return True
 
     lines = [ln for ln in text.split("\n") if ln.strip()]
-    matched = False
-    for idx, line in enumerate(lines[:16]):
-        obj = load_json(line.strip())
-        if obj is None:
-            # Detection sampling can cut the final NDJSON line.
-            return matched and idx == len(lines) - 1
-        if not isinstance(obj, dict):
-            return False
-        if is_opencode_export(obj) or _is_run_json(obj):
-            matched = True
-        elif not _is_future_run_json(obj):
-            return False
-    return matched
+    # A complete first line means JSONL, even when a later record is foreign.
+    if lines and isinstance(load_json(lines[0].strip()), dict):
+        return _looks_like_opencode_jsonl(lines)
+    # Pretty-printed exports use the truncated prefix only when the sample is cut off.
+    return _is_truncated_export(text)
 
 
 def _export_payload(item: Mapping[str, Any]) -> OpenCodeSessionPayload:
@@ -205,28 +246,35 @@ def parse_opencode_stream(
 
     exports: list[OpenCodeSessionPayload] = []
     runs: dict[str, list[dict[str, Any]]] = {}
+    saw_opencode = False
+    saw_foreign = False
     for item in items:
+        if not isinstance(item, Mapping):
+            raise UnsupportedFormatError(_CORRUPT_JSONL)
         if is_opencode_export(item):
+            saw_opencode = True
             exports.append(_export_payload(item))
         elif _is_run_json(item):
+            saw_opencode = True
             runs.setdefault(item["sessionID"].strip(), []).append(dict(item))
+        elif _is_future_run_json(item):
+            continue
+        else:
+            saw_foreign = True
+    if saw_foreign and saw_opencode:
+        raise UnsupportedFormatError(_FOREIGN_JSONL)
+    if not saw_opencode:
+        return []
     return exports + [
         OpenCodeSessionPayload("run-json", {"id": sid}, events=evs) for sid, evs in runs.items()
     ]
 
 
 def _parse_json_line(raw_line: bytes, *, strip_bom: bool = False) -> dict[str, Any] | None:
-    text = raw_line.decode("utf-8", errors="replace").strip()
+    text = raw_line.decode("utf-8", errors="replace")
     if strip_bom:
-        text = text.lstrip("\ufeff").strip()
-    if not text:
-        return None
-    if not text.startswith("{"):
-        raise UnsupportedFormatError("OpenCode JSONL contains a corrupt record.")
-    parsed = load_json(text)
-    if not isinstance(parsed, dict):
-        raise UnsupportedFormatError("OpenCode JSONL contains a corrupt record.")
-    return parsed
+        text = text.lstrip("\ufeff")
+    return _json_object_line(text)
 
 
 def _iter_json_lines(stream: Any) -> Iterator[dict[str, Any]]:
@@ -266,11 +314,24 @@ def iter_opencode_stream_payloads(stream: Any) -> Any:
 
     def _yield_payloads() -> Iterator[OpenCodeSessionPayload]:
         grouped: dict[str, list[dict[str, Any]]] = {}
+        pending_exports: list[OpenCodeSessionPayload] = []
+        saw_opencode = False
+        saw_foreign = False
         for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
             if is_opencode_export(obj):
-                yield _export_payload(obj)
+                saw_opencode = True
+                pending_exports.append(_export_payload(obj))
             elif _is_run_json(obj):
+                saw_opencode = True
                 grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
+            elif _is_future_run_json(obj):
+                continue
+            else:
+                saw_foreign = True
+            if saw_foreign and saw_opencode:
+                raise UnsupportedFormatError(_FOREIGN_JSONL)
+            yield from pending_exports
+            pending_exports.clear()
         yield from _run_payloads(grouped)
 
     return _yield_payloads()

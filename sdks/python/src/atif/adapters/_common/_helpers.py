@@ -602,6 +602,7 @@ __all__ = [
     "first_present",
     "format_iso",
     "infer_canonical_type",
+    "is_opencode_export",
     "normalize_timestamp",
     "ns_to_rfc3339",
     "parse_codex_apply_patch",

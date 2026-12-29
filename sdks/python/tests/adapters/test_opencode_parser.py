@@ -109,7 +109,6 @@ def test_sqlite_bytes_explain_sync() -> None:
     "raw",
     [
         "",
-        "plain text",
         "[]",
         "{}",
         '{"info": {"id": "x"}, "messages": []}',
@@ -119,12 +118,19 @@ def test_sqlite_bytes_explain_sync() -> None:
         '{"type": "error", "timestamp": 1, "sessionID": "ses_a", "error": "x"}',
         '{"type": "tool_use", "timestamp": "soon", "sessionID": "ses_a", "part": {"type": "tool"}}',
         '{"type": "user", "message": {"role": "user"}}\n{"type": "assistant"}',
-        '{"info": ',
     ],
 )
 def test_rejects_other_inputs(raw: str) -> None:
     assert not looks_like_opencode(raw)
     assert parse_opencode_stream(raw) == []
+
+
+def test_truncated_or_corrupt_json_fails_closed() -> None:
+    assert not looks_like_opencode("plain text")
+    assert parse_opencode_stream("plain text") == []
+    assert not looks_like_opencode('{"info": ')
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        parse_opencode_stream('{"info": ')
 
 
 def test_is_opencode_export_guard() -> None:
@@ -154,6 +160,9 @@ def test_bom_prefixed_export_is_detected_and_converted(tmp_path: Path) -> None:
     raw = b"  \xef\xbb\xbf" + fixture("minimal").read_bytes()
     assert looks_like_opencode(raw)
     assert adapters.detect_adapter_bytes(raw) == "opencode"
+    assert adapters.get_adapter("opencode").detect(raw, filename="session.atif.jsonl") is False
+    assert adapters.get_adapter("opencode").detect(raw, filename="opencode.db") is False
+    assert adapters.get_adapter("opencode").detect(raw, filename="minimal.jsonl") is True
     plain = convert("minimal", tmp_path)
     marked = convert(raw, tmp_path)
     assert marked[0]["id"] == plain[0]["id"]
@@ -200,8 +209,11 @@ def test_unicode_line_separator_does_not_change_other_adapters(
     _, parsed, _ = parse_json_or_jsonl(raw)
     assert len(parsed) == len([ln for ln in original.split("\n") if ln.strip()])
     assert adapters.detect_adapter_bytes(raw.encode()) == agent
-    assert list(adapters.iter_events_bytes(original.encode(), from_format=agent))
-    assert list(adapters.iter_events_bytes(raw.encode(), from_format=agent))
+    original_events = list(adapters.iter_events_bytes(original.encode(), from_format=agent))
+    injected_events = list(adapters.iter_events_bytes(raw.encode(), from_format=agent))
+    assert original_events
+    assert injected_events
+    assert "\u2028" in json.dumps(injected_events, ensure_ascii=False)
 
 
 def _stream(blob: bytes) -> Any:
@@ -248,3 +260,35 @@ def test_stream_payloads_and_buffered_parity() -> None:
         parse_opencode_stream(corrupt)
     with pytest.raises(UnsupportedFormatError, match="corrupt record"):
         list(adapters.iter_events_bytes(corrupt, from_format="opencode"))
+
+    leading = b"{not json\n" + export.rstrip() + b"\n"
+    assert not looks_like_opencode(leading)
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        parse_opencode_stream(leading)
+    fallback = _stream(leading)
+    assert isinstance(fallback, (bytes, bytearray))
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        parse_opencode_stream(fallback)
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        list(adapters.iter_events_bytes(leading, from_format="opencode"))
+
+
+def test_trailing_junk_and_foreign_jsonl_are_rejected() -> None:
+    export = fixture("minimal").read_bytes().rstrip()
+    foreign = b'{"type":"user","message":{"role":"user"}}'
+    mixed = export + b"\n" + foreign + b"\n"
+    assert not looks_like_opencode(mixed)
+    assert adapters.detect_adapter_bytes(mixed) != "opencode"
+    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
+        parse_opencode_stream(mixed)
+    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
+        list(_stream(mixed))
+    with pytest.raises(UnsupportedFormatError, match="non-OpenCode record"):
+        list(adapters.iter_events_bytes(mixed, from_format="opencode"))
+
+    pretty = json.dumps(load_export("minimal"), indent=2).encode() + b'\n{"foo":1}\n'
+    assert not looks_like_opencode(pretty)
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        parse_opencode_stream(pretty)
+    with pytest.raises(UnsupportedFormatError):
+        list(adapters.iter_events_bytes(pretty, from_format="opencode"))

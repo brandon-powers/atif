@@ -54,6 +54,7 @@ from atif.adapters.protocol import (
     SessionRef,
     SessionStore,
     SimpleSessionStore,
+    StoreOpenError,
     StoreSession,
     StreamSource,
     adapter_accepts_format,
@@ -1584,7 +1585,7 @@ def run_discover_sessions(
             fmt = info.format
             try:
                 found = _discover_from_store(adapter, explicit_locs)
-            except ValueError as exc:
+            except StoreOpenError as exc:
                 # An explicit file for another harness is not fatal in an unscoped scan.
                 warnings.warn(
                     f"Skipping {fmt} store during unscoped discovery: {exc}",

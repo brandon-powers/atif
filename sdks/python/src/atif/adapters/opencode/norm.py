@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Metrics, status, error, media, and metadata normalization for OpenCode."""
 
 from __future__ import annotations
