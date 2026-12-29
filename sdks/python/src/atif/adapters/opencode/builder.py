@@ -40,6 +40,7 @@ from .norm import (
     is_aborted_error,
     is_context_overflow_error,
     map_outcome_status,
+    normalize_error_info,
     normalize_stop_reason,
     terminal_status_for_error,
     unwrap_tool_metadata,
@@ -115,6 +116,7 @@ class _OpenCodeEventBuilder:
         self.version = str(info.get("version") or "").strip()
         self.agent_role = str(info.get("agent") or "").strip()
         self.model_id, self.provider_id, self.variant = extract_model_tuple(info.get("model"))
+        self._emitted_model_has_params = bool(self.variant)
         self.header_emitted = False
         self.first_ts = self.max_ts = ""
         self.empty_ts_events: list[dict[str, Any]] = []
@@ -130,6 +132,39 @@ class _OpenCodeEventBuilder:
         self.terminal_error: dict[str, Any] | None = None
         if created := as_mapping(info.get("time")).get("created"):
             self.observe_ts(created)
+
+    def clear_terminal_state(self) -> None:
+        self.last_idle_outcome = self.terminal_status = self.terminal_error = None
+
+    def record_error_outcome(self, raw_error: Any, err_info: dict[str, Any]) -> str:
+        status = terminal_status_for_error(raw_error)
+        self.terminal_status = status
+        self.terminal_error = err_info
+        return status
+
+    def record_idle_outcome(self, outcome: Any, raw_error: Any = None) -> None:
+        mapped = map_outcome_status(outcome)
+        idle_err = normalize_error_info(raw_error) if raw_error else None
+        if mapped == "completed":
+            self.last_idle_outcome = "completed"
+            self.terminal_status = self.terminal_error = None
+        elif idle_err is not None:
+            self.terminal_error = idle_err
+            err_status = terminal_status_for_error(raw_error)
+            if mapped == "cancelled":
+                self.last_idle_outcome = mapped
+            elif err_status in ("context_limit", "cancelled") or not mapped:
+                self.terminal_status = err_status
+                self.last_idle_outcome = None if err_status == "context_limit" else err_status
+            else:
+                self.last_idle_outcome = mapped
+        elif mapped:
+            if mapped == "failed" and self.terminal_status == "context_limit":
+                self.last_idle_outcome = None
+            else:
+                if mapped != "failed":
+                    self.terminal_error = None
+                self.last_idle_outcome = mapped
 
     def next_event_id(self, prefix: str) -> str:
         self._seq += 1
@@ -240,6 +275,7 @@ class _OpenCodeEventBuilder:
                 agent["role"] = self.agent_role
             if self.model_id:
                 agent["model"] = build_model_meta(self.model_id, self.provider_id, self.variant)
+                self._emitted_model_has_params = bool(self.variant)
             patch: dict[str, Any] = {
                 "agent": agent,
                 "extensions": self._build_trajectory_extensions(),
@@ -274,19 +310,24 @@ class _OpenCodeEventBuilder:
             prov_changed = bool(provider_id) and provider_id != self.provider_id
             var_changed = bool(variant) and variant != self.variant
             if model_changed or prov_changed or var_changed:
-                clear_params = False
+                skip_traj_model = bool(model_changed and self.provider_id and not provider_id)
                 if model_changed:
-                    clear_params = bool(self.variant and not variant)
                     self.model_id, self.provider_id, self.variant = model_id, provider_id, variant
                 else:
                     if prov_changed:
                         self.provider_id = provider_id
                     if var_changed:
                         self.variant = variant
-                inc_agent["name"] = AGENT_NAME
-                inc_agent["model"] = build_model_meta(
-                    self.model_id, self.provider_id, self.variant, clear_parameters=clear_params
-                )
+                if not skip_traj_model:
+                    clear_params = bool(self._emitted_model_has_params and not self.variant)
+                    self._emitted_model_has_params = bool(self.variant)
+                    inc_agent["name"] = AGENT_NAME
+                    inc_agent["model"] = build_model_meta(
+                        self.model_id,
+                        self.provider_id,
+                        self.variant,
+                        clear_parameters=clear_params,
+                    )
         if agent_role and agent_role != self.agent_role:
             self.agent_role = agent_role
             inc_agent["name"], inc_agent["role"] = AGENT_NAME, agent_role
@@ -331,6 +372,7 @@ class _OpenCodeEventBuilder:
         metrics: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
         failed: bool = False,
+        stop_reason: str = "errored",
     ) -> None:
         comp: dict[str, Any] = {"trigger": trigger}
         if not failed:
@@ -349,7 +391,7 @@ class _OpenCodeEventBuilder:
         if metrics is not None:
             step["metrics"] = metrics
         if failed:
-            step["stop_reason"] = "errored"
+            step["stop_reason"] = stop_reason
             if error is not None:
                 step["error"] = error
         self.emit("oc-compact", ts, track_step_window=False, step=step)

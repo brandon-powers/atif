@@ -22,6 +22,7 @@ import sqlite3
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,15 +35,36 @@ from .translator import AGENT_NAME, translate_opencode_session_to_atif_events
 _SQLITE_TIMEOUT_SEC = 5.0
 _SQLITE_BUSY_TIMEOUT_MS = int(_SQLITE_TIMEOUT_SEC * 1000)
 
+
+@dataclass(frozen=True, slots=True)
+class _SchemaSpec:
+    schema: str
+    sess_tbl: str
+    msg_tbl: str
+    part_tbl: str
+    req_msg_cols: frozenset[str]
+    req_part_cols: frozenset[str]
+    discover_cols: tuple[str, ...]
+    info_cols: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _DiscoveredSession:
+    rank: tuple[float, int]
+    ref: SessionRef
+    db_key: str
+    schema: str
+
+
 _SCHEMA_SPECS = (
-    (
-        "v2",
-        "session_v2",
-        "session_message",
-        "session_part",
-        frozenset({"id", "session_id", "type", "time_created", "data"}),
-        frozenset({"session_id", "message_id", "ordinal", "data"}),
-        (
+    _SchemaSpec(
+        schema="v2",
+        sess_tbl="session_v2",
+        msg_tbl="session_message",
+        part_tbl="session_part",
+        req_msg_cols=frozenset({"id", "session_id", "type", "time_created", "data"}),
+        req_part_cols=frozenset({"session_id", "message_id", "ordinal", "data"}),
+        discover_cols=(
             "id",
             "parent_id",
             "fork_session_id",
@@ -51,7 +73,7 @@ _SCHEMA_SPECS = (
             "time_created",
             "time_updated",
         ),
-        (
+        info_cols=(
             "id",
             "project_id",
             "workspace_id",
@@ -71,15 +93,15 @@ _SCHEMA_SPECS = (
             "time_updated",
         ),
     ),
-    (
-        "v1",
-        "session",
-        "message",
-        "part",
-        frozenset({"id", "session_id", "time_created", "data"}),
-        frozenset({"id", "session_id", "message_id", "data"}),
-        ("id", "parent_id", "title", "directory", "time_created", "time_updated"),
-        (
+    _SchemaSpec(
+        schema="v1",
+        sess_tbl="session",
+        msg_tbl="message",
+        part_tbl="part",
+        req_msg_cols=frozenset({"id", "session_id", "time_created", "data"}),
+        req_part_cols=frozenset({"id", "session_id", "message_id", "data"}),
+        discover_cols=("id", "parent_id", "title", "directory", "time_created", "time_updated"),
+        info_cols=(
             "id",
             "project_id",
             "parent_id",
@@ -95,7 +117,7 @@ _SCHEMA_SPECS = (
         ),
     ),
 )
-_SPEC_BY_SCHEMA = {spec[0]: spec for spec in _SCHEMA_SPECS}
+_SPEC_BY_SCHEMA = {spec.schema: spec for spec in _SCHEMA_SPECS}
 _SCALAR_FIELDS = ("slug", "title", "version", "share_url", "agent")
 
 
@@ -245,20 +267,14 @@ class OpenCodeStoreSession:
         self._agent = agent
         self._db_paths = list(db_paths)
         self._explicit_single_db = explicit_single_db
-        self._conns: dict[str, sqlite3.Connection] = {}
-        self._tables: dict[str, set[str]] = {}
+        self._conns: dict[str, tuple[sqlite3.Connection, set[str]]] = {}
         self._columns: dict[tuple[str, str], set[str]] = {}
         self._session_index: dict[str, tuple[str, str]] = {}
         self._allowed_keys: frozenset[str] | None = None
 
     def _get_conn(self, db_key: str) -> tuple[sqlite3.Connection, set[str]]:
-        conn, tables = self._conns.get(db_key), self._tables.get(db_key)
-        if conn is None or tables is None:
-            if conn is not None:
-                with suppress(sqlite3.Error):
-                    conn.close()
-                self._conns.pop(db_key, None)
-                self._tables.pop(db_key, None)
+        entry = self._conns.get(db_key)
+        if entry is None:
             conn = _connect_readonly(Path(db_key))
             try:
                 rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -267,8 +283,9 @@ class OpenCodeStoreSession:
                 with suppress(sqlite3.Error):
                     conn.close()
                 raise
-            self._conns[db_key], self._tables[db_key] = conn, tables
-        return conn, tables
+            entry = (conn, tables)
+            self._conns[db_key] = entry
+        return entry
 
     def _get_columns(self, conn: sqlite3.Connection, db_key: str, table: str) -> set[str]:
         key = (db_key, table)
@@ -279,10 +296,10 @@ class OpenCodeStoreSession:
 
     def discover(self) -> list[SessionRef]:
         """Discover V2 and V1 OpenCode sessions across opened DBs, sorted newest-first."""
-        best: dict[str, tuple[tuple[float, int], SessionRef, str, str]] = {}
+        best: dict[str, _DiscoveredSession] = {}
         for db_path in self._db_paths:
             try:
-                db_key = str(db_path.resolve())
+                db_key = _safe_realpath(db_path) or str(db_path.resolve())
                 conn, tables = self._get_conn(db_key)
             except (sqlite3.Error, OSError, RuntimeError) as exc:
                 if self._explicit_single_db:
@@ -291,7 +308,7 @@ class OpenCodeStoreSession:
                     ) from exc
                 continue
             for spec in _SCHEMA_SPECS:
-                if spec[1] in tables and spec[2] in tables:
+                if spec.sess_tbl in tables and spec.msg_tbl in tables:
                     try:
                         self._discover_schema(conn, db_key, tables, spec, best)
                     except sqlite3.Error as exc:
@@ -299,8 +316,8 @@ class OpenCodeStoreSession:
                             raise ValueError(
                                 f"Failed to read OpenCode SQLite database {db_path}: {exc}"
                             ) from exc
-        self._session_index = {sid: (k, s) for sid, (_, _, k, s) in best.items()}
-        refs = [ref for _, ref, _, _ in best.values()]
+        self._session_index = {sid: (d.db_key, d.schema) for sid, d in best.items()}
+        refs = [d.ref for d in best.values()]
         refs.sort(key=lambda r: (r.modified_at or 0.0, r.session_id), reverse=True)
         return refs
 
@@ -309,28 +326,29 @@ class OpenCodeStoreSession:
         conn: sqlite3.Connection,
         db_key: str,
         tables: set[str],
-        spec: tuple[Any, ...],
-        best: dict[str, tuple[tuple[float, int], SessionRef, str, str]],
+        spec: _SchemaSpec,
+        best: dict[str, _DiscoveredSession],
     ) -> None:
-        schema, sess_tbl, msg_tbl, part_tbl, req_msg_cols, req_part_cols, desired_cols, _ = spec
-        msg_cols = self._get_columns(conn, db_key, msg_tbl)
-        if not req_msg_cols.issubset(msg_cols):
+        msg_cols = self._get_columns(conn, db_key, spec.msg_tbl)
+        if not spec.req_msg_cols.issubset(msg_cols):
             return
-        sess_cols = self._get_columns(conn, db_key, sess_tbl)
-        wanted = [c for c in desired_cols if c in sess_cols]
+        sess_cols = self._get_columns(conn, db_key, spec.sess_tbl)
+        wanted = [c for c in spec.discover_cols if c in sess_cols]
         if "id" not in wanted:
             return
         rk = set(wanted)
-        part_cols = self._get_columns(conn, db_key, part_tbl) if part_tbl in tables else set()
-        has_parts = req_part_cols.issubset(part_cols)
+        part_cols = (
+            self._get_columns(conn, db_key, spec.part_tbl) if spec.part_tbl in tables else set()
+        )
+        has_parts = spec.req_part_cols.issubset(part_cols)
         has_msg_upd = "time_updated" in msg_cols
         has_part_upd = has_parts and "time_updated" in part_cols
 
         select_cols = [*(f"s.{_qi(c)}" for c in wanted)]
         joins: list[str] = []
-        agg_specs = [(msg_tbl, "m", "_msg", has_msg_upd)]
+        agg_specs = [(spec.msg_tbl, "m", "_msg", has_msg_upd)]
         if has_parts:
-            agg_specs.append((part_tbl, "p", "_part", has_part_upd))
+            agg_specs.append((spec.part_tbl, "p", "_part", has_part_upd))
         for tbl, alias, prefix, has_upd in agg_specs:
             select_cols.append(f"COALESCE({alias}.cnt, 0) AS {prefix}_count")
             upd_agg = ""
@@ -341,39 +359,38 @@ class OpenCodeStoreSession:
                 f"LEFT JOIN (SELECT session_id, COUNT(*) AS cnt{upd_agg} "
                 f"FROM {_qi(tbl)} GROUP BY session_id) {alias} ON {alias}.session_id = s.id"
             )
-        query = f"SELECT {', '.join(select_cols)} FROM {_qi(sess_tbl)} s {' '.join(joins)}"
-        schema_rank = 2 if schema == "v2" else 1
+        query = f"SELECT {', '.join(select_cols)} FROM {_qi(spec.sess_tbl)} s {' '.join(joins)}"
+        schema_rank = 2 if spec.schema == "v2" else 1
         for row in conn.execute(query).fetchall():
             sid = str(row["id"] or "").strip()
-            if not sid:
+            msg_count = int(row["_msg_count"] or 0)
+            if not sid or msg_count == 0:
                 continue
             t_upd = row["time_updated"] if "time_updated" in rk else None
             mod = _epoch_ms_to_sec(t_upd) or _epoch_ms_to_sec(
                 row["time_created"] if "time_created" in rk else None
             )
             rank = (mod or 0.0, schema_rank)
-            if (prev := best.get(sid)) is not None and rank <= prev[0]:
+            if (prev := best.get(sid)) is not None and rank <= prev.rank:
                 continue
-            extra: dict[str, Any] = {"db_path": db_key, "schema": schema}
-            for col in ("title", "directory", "fork_session_id"):
+            extra: dict[str, Any] = {"db_path": db_key, "schema": spec.schema}
+            for col in ("title", "directory"):
                 if col in rk and row[col]:
-                    extra[col] = (
-                        str(row[col]).strip() if col == "fork_session_id" else str(row[col])
-                    )
-            parent_id = (
-                str(row["parent_id"]).strip() if "parent_id" in rk and row["parent_id"] else None
-            )
+                    extra[col] = str(row[col])
+            if "fork_session_id" in rk and (fork_sid := str(row["fork_session_id"] or "").strip()):
+                extra["fork_session_id"] = fork_sid
+            parent_id = str(row["parent_id"] or "").strip() or None if "parent_id" in rk else None
             part_count = int(row["_part_count"] or 0) if has_parts else 0
             msg_max_upd = row["_msg_max_upd"] if has_msg_upd else 0
             part_max_upd = row["_part_max_upd"] if has_part_upd else 0
-            best[sid] = (
-                rank,
-                SessionRef(
+            best[sid] = _DiscoveredSession(
+                rank=rank,
+                ref=SessionRef(
                     session_id=sid,
                     agent=self._agent,
                     parent_session_id=parent_id,
                     etag=(
-                        f"{schema}:{t_upd or 0}:{int(row['_msg_count'] or 0)}:"
+                        f"{spec.schema}:{t_upd or 0}:{msg_count}:"
                         f"{part_count}:{msg_max_upd or 0}:{part_max_upd or 0}"
                     ),
                     modified_at=mod,
@@ -381,8 +398,8 @@ class OpenCodeStoreSession:
                     path=None,
                     extra=extra,
                 ),
-                db_key,
-                schema,
+                db_key=db_key,
+                schema=spec.schema,
             )
 
     def _load_project_vcs(
@@ -391,6 +408,8 @@ class OpenCodeStoreSession:
         if not project_id or "project" not in tables:
             return None
         cols = self._get_columns(conn, db_key, "project")
+        if "id" not in cols:
+            return None
         wanted = [c for c in ("vcs", "worktree") if c in cols]
         if not wanted:
             return None
@@ -408,32 +427,34 @@ class OpenCodeStoreSession:
         return vcs
 
     def _load_session_info(
-        self, conn: sqlite3.Connection, db_key: str, session_id: str, spec: tuple[Any, ...]
+        self, conn: sqlite3.Connection, db_key: str, session_id: str, spec: _SchemaSpec
     ) -> dict[str, Any]:
-        schema, sess_tbl, *_, desired_cols = spec
-        is_v2 = schema == "v2"
-        cols = self._get_columns(conn, db_key, sess_tbl)
-        wanted = [c for c in desired_cols if c in cols]
+        is_v2 = spec.schema == "v2"
+        cols = self._get_columns(conn, db_key, spec.sess_tbl)
+        wanted = [c for c in spec.info_cols if c in cols]
         if "id" not in wanted:
-            raise FileNotFoundError(f"OpenCode {schema.upper()} session table missing 'id' column.")
+            raise FileNotFoundError(
+                f"OpenCode {spec.schema.upper()} session table missing 'id' column."
+            )
         row = conn.execute(
-            f"SELECT {', '.join(_qi(c) for c in wanted)} FROM {_qi(sess_tbl)} WHERE id = ?",
+            f"SELECT {', '.join(_qi(c) for c in wanted)} FROM {_qi(spec.sess_tbl)} WHERE id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
-            raise FileNotFoundError(f"OpenCode {schema.upper()} session {session_id!r} not found.")
+            raise FileNotFoundError(
+                f"OpenCode {spec.schema.upper()} session {session_id!r} not found."
+            )
         rk = set(wanted)
         info: dict[str, Any] = {"id": session_id}
-        field_map = (
+        field_map: list[tuple[str, str]] = [
             ("project_id", "projectID"),
             ("parent_id", "parentID"),
             *((k, k) for k in _SCALAR_FIELDS),
-            *(
-                (("path", "subpath"), ("idle_outcome", "outcome"))
-                if is_v2
-                else (("directory", "directory"),)
-            ),
-        )
+        ]
+        if is_v2:
+            field_map.extend((("path", "subpath"), ("idle_outcome", "outcome")))
+        else:
+            field_map.append(("directory", "directory"))
         for col, key in field_map:
             if col in rk and row[col]:
                 info[key] = str(row[col])
@@ -464,7 +485,6 @@ class OpenCodeStoreSession:
         self, conn: sqlite3.Connection, db_key: str, tables: set[str], session_id: str, schema: str
     ) -> OpenCodeSessionPayload:
         spec = _SPEC_BY_SCHEMA[schema]
-        _, _, msg_tbl, part_tbl, req_msg_cols, req_part_cols, _, _ = spec
         is_v2 = schema == "v2"
         started_tx = False
         if not conn.in_transaction:
@@ -472,16 +492,18 @@ class OpenCodeStoreSession:
             started_tx = True
         try:
             info = self._load_session_info(conn, db_key, session_id, spec)
-            msg_cols = self._get_columns(conn, db_key, msg_tbl) if msg_tbl in tables else set()
-            if not req_msg_cols.issubset(msg_cols):
+            msg_cols = (
+                self._get_columns(conn, db_key, spec.msg_tbl) if spec.msg_tbl in tables else set()
+            )
+            if not spec.req_msg_cols.issubset(msg_cols):
                 raise FileNotFoundError(
-                    f"OpenCode {schema.upper()} {msg_tbl} missing required columns "
+                    f"OpenCode {schema.upper()} {spec.msg_tbl} missing required columns "
                     f"for {session_id!r}."
                 )
 
             parts_by_msg: dict[str, list[dict[str, Any]]] = {}
-            if part_tbl in tables and req_part_cols.issubset(
-                self._get_columns(conn, db_key, part_tbl)
+            if spec.part_tbl in tables and spec.req_part_cols.issubset(
+                self._get_columns(conn, db_key, spec.part_tbl)
             ):
                 part_sql = (
                     "SELECT message_id, ordinal, data FROM session_part "
@@ -521,13 +543,9 @@ class OpenCodeStoreSession:
                     elif raw_time.get("created") is None:
                         parsed["time"] = {**raw_time, "created": mrow["time_created"]}
                 if is_v2:
-                    mtype = (
-                        str(mrow["type"])
-                        if mrow["type"] is not None
-                        else str(parsed.get("type") or "")
-                    )
+                    mtype = str(mrow["type"] or parsed.get("type") or "")
                     parsed["id"], parsed["type"] = mid, mtype
-                    if mtype == "assistant":
+                    if mtype.lower() == "assistant":
                         inline = parsed.get("content")
                         inline_list = (
                             [dict(x) for x in inline if isinstance(x, Mapping)]
@@ -583,11 +601,10 @@ class OpenCodeStoreSession:
 
     def close(self) -> None:
         """Close all open read-only SQLite connections."""
-        for conn in self._conns.values():
+        for conn, _ in self._conns.values():
             with suppress(sqlite3.Error):
                 conn.close()
         self._conns.clear()
-        self._tables.clear()
         self._columns.clear()
         self._session_index.clear()
         self._allowed_keys = None

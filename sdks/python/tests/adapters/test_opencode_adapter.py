@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import random
 from pathlib import Path
@@ -26,6 +27,7 @@ import pytest
 from atif import adapters
 from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.opencode.translator import translate_opencode_to_atif_events
+from atif.adapters.protocol import ConvertOptions
 
 from .helpers_opencode import (
     _T0,
@@ -178,8 +180,8 @@ def test_v2_special_messages_compaction_shell_and_switches(tmp_path: Path) -> No
     assert "gemini-2.5-pro" in meta_models
 
 
-def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
-    """Covers fork.boundary str, status derivation, model switch, shell, compaction, run-json."""
+def test_v2_fork_shell_compaction_and_model_switch(tmp_path: Path) -> None:
+    """Covers fork.boundary, shell states, cancelled/failed compaction, and model switches."""
     t = _T_ALT
     wf_st = {
         "status": "completed",
@@ -188,7 +190,13 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
         "output": "ok",
         "time": {"start": t + 1000},
     }
-    wf_tool = {"type": "tool", "callID": "wf_1", "tool": "webfetch", "state": wf_st}
+    wf_tool = {
+        "type": "tool",
+        "callID": "wf_1",
+        "tool": "webfetch",
+        "executed": True,
+        "state": wf_st,
+    }
     a1_c = [{"type": "reasoning", "text": "", "signature": "sig_redacted_1"}, wf_tool]
     m1 = _asst(
         "msg_1",
@@ -218,6 +226,13 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
         reason="auto",
         error=_err("error", "compaction failed"),
     )
+    cc = _msg(
+        "msg_comp_cancel",
+        "compaction",
+        t + 10500,
+        status="aborted",
+        reason="manual",
+    )
     msgs = [
         m1,
         _msg("msg_sh_to", "shell", t + 6000, command="sleep 99", status="timeout"),
@@ -225,6 +240,7 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
         _msg("msg_sh_ex", "shell", t + 8000, command="echo hi", status="exited"),
         _msg("msg_comp_run", "compaction", t + 9000, status="running"),
         cf,
+        cc,
         m2,
     ]
     v2_raw = _v2(
@@ -247,21 +263,38 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
     step1 = tr.steps[0]
     assert step1.content[0].reasoning is not None
     assert step1.content[0].reasoning.signature == "sig_redacted_1"
+    assert step1.actions[0].executor == "provider"
     assert step1.actions[0].errored is False and step1.end_time == "2024-10-30T10:00:05Z"
     sh_steps = [s for s in tr.steps if s.source == "user" and s.actions]
     sh0 = sh_steps[0].actions[0]
     assert sh0.errored is True and sh0.error is not None and sh0.error.code == "timeout"
     assert sh_steps[1].actions[0].errored is None and sh_steps[2].actions[0].errored is None
     comp_steps = [s for s in tr.steps if s.compaction is not None]
-    assert len(comp_steps) == 1 and comp_steps[0].stop_reason == "errored"
+    assert [s.stop_reason for s in comp_steps] == ["errored", "cancelled"]
     assert comp_steps[0].compaction is not None and comp_steps[0].compaction.boundary is None
-    assert tr.trajectory.agent.model is not None and tr.trajectory.agent.model.name == "gpt-5"
-    assert not tr.trajectory.agent.model.parameters
+    # Provider-less model switch must not leave mismatched (gpt-5, anthropic) at trajectory level.
+    assert tr.trajectory.agent.model is not None
+    assert (tr.trajectory.agent.model.name, tr.trajectory.agent.model.provider) == (
+        "claude-4",
+        "anthropic",
+    )
     last_model = tr.steps[-1].model
     assert last_model is not None and last_model.name == "gpt-5"
     assert last_model.provider is None and not last_model.parameters
 
-    # Status omitted when finish="length" so Phase 3 derives (not forced "completed").
+    # Subsequent switch with explicit provider updates trajectory.agent.model and clears parameters.
+    m3 = _asst(
+        "msg_3", [_txt("final")], t + 13000, t + 14000, model=_mod("gpt-5", "openai"), finish="stop"
+    )
+    doc3 = _load(_v2("ses_sw3", [m1, m2, m3], t0=t, projectID="p").decode())
+    am3 = doc3.trajectories[0].trajectory.agent.model
+    assert am3 is not None and (am3.name, am3.provider) == ("gpt-5", "openai")
+    assert not am3.parameters
+
+
+def test_v2_length_finish_omits_terminal_status() -> None:
+    """Status omitted when finish='length' so Phase 3 derives (not forced 'completed')."""
+    t = _T_ALT
     len_msg = _asst("msg_l1", [_txt("trunc")], t + 1000, t + 2000, finish="length")
     len_raw = _v2("ses_len_1", [len_msg], t0=t, projectID="p")
     len_evs = list(adapters.iter_events_bytes(len_raw.decode(), from_format="opencode"))
@@ -271,7 +304,10 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
         if ev.get("event", {}).get("event_id", "").startswith("oc-end")
     )
 
-    # run --format json double-nested state.metadata.metadata + state.metadata.content + abort.
+
+def test_run_json_nested_metadata_and_abort(tmp_path: Path) -> None:
+    """run --format json handles double-nested metadata, content output, and abort errors."""
+    t = _T_ALT
     run_meta = {"metadata": {"exit": 3, "truncated": False}, "content": [_txt("boom")]}
     run_st = {
         "status": "completed",
@@ -297,11 +333,16 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
     assert act.errored is True and act.output[0].text == "boom"
     assert rt.steps[0].stop_reason == "cancelled" and rt.trajectory.status == "cancelled"
 
-    # V1: deferred compaction follows enclosing turn step; cost not double-counted.
+
+def test_v1_deferred_compaction_patch_and_retry_grouping(tmp_path: Path) -> None:
+    """V1 keeps mid-message patch and leading retry attached without empty steps or double cost."""
+    t = _T_ALT
     a1_parts = [
+        {"type": "retry", "attempt": 2},
         {"type": "step-start"},
         _txt("t1"),
         {"type": "step-finish", "cost": 0.002, "reason": "tool-calls"},
+        {"type": "patch", "files": ["a.py"]},
         {"type": "step-start"},
         _txt("t2"),
         {"type": "step-finish", "reason": "stop"},
@@ -316,11 +357,17 @@ def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
     v1_a = _v1_msg(
         "msg_a1", "assistant", a1_parts, t + 1000, t + 5000, sessionID="ses_v1_reg", cost=0.005
     )
-    v1_loaded = _load(_v1("ses_v1_reg", [v1_u, v1_a], time={"created": t}).decode())
+    raw = _v1("ses_v1_reg", [v1_u, v1_a], time={"created": t}).decode()
+    raw_evs = list(adapters.iter_events_bytes(raw, from_format="opencode"))
+    assert len([e for e in raw_evs if e["event"]["event_id"].startswith("oc-agent")]) == 2
+    v1_loaded = _load(raw)
     _assert_valid_doc(tmp_path, v1_loaded, "v1_reg")
     v1_steps = v1_loaded.trajectories[0].steps
     assert v1_steps[0].source == "user" and v1_steps[1].compaction is not None
     assert v1_steps[2].metrics is not None and v1_steps[2].metrics.cost_usd == pytest.approx(0.002)
+    assert v1_steps[2].metrics.retry_count == 2
+    assert v1_steps[2].extensions is not None
+    assert v1_steps[2].extensions["ai.opencode"]["patches"] == [{"hash": "", "files": ["a.py"]}]
     assert v1_steps[3].metrics is None or v1_steps[3].metrics.cost_usd is None
 
 
@@ -398,7 +445,7 @@ def test_translator_status_chronology_and_turn_regressions(tmp_path: Path) -> No
     assert traj.trajectory.error is not None and traj.trajectory.error.code == "context_overflow"
     assert traj.steps[1].source == "agent" and traj.steps[1].stop_reason == "refused"
     assert traj.steps[2].actions[0].errored is True
-    assert traj.steps[3].compaction is not None and traj.steps[3].stop_reason == "errored"
+    assert traj.steps[3].compaction is not None and traj.steps[3].stop_reason == "cancelled"
 
     # 2. Stale terminal error is cleared by a subsequent user step.
     stale_msgs = [
@@ -606,8 +653,6 @@ def test_run_json_error_before_step_finish(tmp_path: Path, with_text: bool, reas
 
 def test_run_json_abort_pending_shell_and_nan_stream(tmp_path: Path) -> None:
     """Covers standalone abort stop_reason, unknown shell status, and NaN-safe import_stream."""
-    import io
-
     t = _T0
     ab_doc = _load(
         _rj_stream(_rje("error", "ses_ab", t, error=_err("MessageAbortedError", "stop")))
@@ -633,6 +678,39 @@ def test_run_json_abort_pending_shell_and_nan_stream(tmp_path: Path) -> None:
     assert res.records_written >= 1 and b"null" in dest.getvalue()
     assert b"NaN" not in dest.getvalue()
     _assert_valid_doc(tmp_path, _load(nan_raw), "nan_safe")
+
+
+def test_anonymous_export_collision_and_convert_options() -> None:
+    """Anonymous multi-session exports stay distinct; ConvertOptions applies only to single."""
+    t = _T0
+    exp1 = {
+        "info": {"directory": "/repo", "time": {"created": t}},
+        "messages": [{"id": "msg_1", "type": "user", "text": "one", "time": {"created": t}}],
+    }
+    exp2 = {
+        "info": {"directory": "/repo", "time": {"created": t}},
+        "messages": [{"id": "msg_2", "type": "user", "text": "two", "time": {"created": t}}],
+    }
+    multi_raw = (json.dumps(exp1) + "\n" + json.dumps(exp2)).encode()
+    multi_evs = list(
+        adapters.iter_events_bytes(
+            multi_raw,
+            from_format="opencode",
+            options=ConvertOptions(session_id="override-s", trajectory_id="override-t"),
+        )
+    )
+    tids = {ev["trajectory_id"] for ev in multi_evs}
+    assert len(tids) == 2 and "override-t" not in tids
+
+    single_evs = list(
+        adapters.iter_events_bytes(
+            json.dumps(exp1).encode(),
+            from_format="opencode",
+            options=ConvertOptions(session_id="override-s", trajectory_id="override-t"),
+        )
+    )
+    assert {ev["session_id"] for ev in single_evs} == {"override-s"}
+    assert {ev["trajectory_id"] for ev in single_evs} == {"override-t"}
 
 
 def test_seeded_fuzz_determinism_and_invariants(tmp_path: Path) -> None:

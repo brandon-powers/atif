@@ -24,11 +24,12 @@ import pytest
 
 from atif import adapters
 from atif.adapters._common import EPOCH_ISO
-from atif.adapters._common._helpers import is_opencode_export_shape
 from atif.adapters.opencode.parser import (
+    is_opencode_export_shape,
     iter_opencode_stream_payloads,
     looks_like_opencode,
     normalize_opencode_timestamp,
+    parse_opencode_stream,
 )
 from atif.adapters.opencode.translator import translate_opencode_to_atif_events
 from atif.errors import UnsupportedFormatError
@@ -208,8 +209,15 @@ def test_bom_and_collision_matrix() -> None:
         b'  \xef\xbb\xbf{"info":{"id":"ses_bom","time":{"created":1730282400000}},'
         b'"messages":[{"id":"msg_1","type":"user","text":"hi","time":{"created":1730282400000}}]}'
     )
-    assert looks_like_opencode(ws_bom) is True
-    assert len(list(adapters.iter_events_bytes(ws_bom, from_format="opencode"))) >= 1
+    pretty_ws_bom = (
+        b'  \xef\xbb\xbf{\n  "info": {"id": "ses_pbom", "time": {"created": 1730282400000}},\n'
+        b'  "messages": [{"id": "msg_1", "type": "user", "text": "hi",'
+        b' "time": {"created": 1730282400000}}]\n}'
+    )
+    for sample in (ws_bom, pretty_ws_bom):
+        assert looks_like_opencode(sample) is True
+        assert len(parse_opencode_stream(sample)) == 1
+        assert len(list(adapters.iter_events_bytes(sample, from_format="opencode"))) >= 1
 
     future_run = _rj_stream(
         _rje("step_start", "ses_f1", _T_ALT, "m1"),

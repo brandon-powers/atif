@@ -35,9 +35,7 @@ from .norm import (
     convert_opencode_file_part,
     extract_model_tuple,
     extract_opencode_metrics,
-    map_outcome_status,
     normalize_error_info,
-    terminal_status_for_error,
 )
 from .parser import OpenCodeSessionPayload, parse_opencode_stream
 from .turn_state import _TurnAccumulator, append_text_part
@@ -124,7 +122,7 @@ def _translate_v2_shell(
     }
     if ts:
         step["start_time"] = ts
-    builder.last_idle_outcome = builder.terminal_status = builder.terminal_error = None
+    builder.clear_terminal_state()
     builder.emit("oc-shell-step", ts, step=step)
     if comp_patch is not None:
         builder.emit("oc-shell-res", comp_ts, action=comp_patch)
@@ -140,7 +138,7 @@ def _translate_v2_messages(
 
         if mtype == "user":
             builder.ensure_header(ts)
-            builder.last_idle_outcome = builder.terminal_status = builder.terminal_error = None
+            builder.clear_terminal_state()
             content: list[dict[str, Any]] = []
             if isinstance(msg.get("text"), str) and msg["text"]:
                 content.append({"type": "text", "text": msg["text"]})
@@ -230,7 +228,8 @@ def _translate_v2_messages(
             if comp_status == "running":
                 continue
             builder.ensure_header(ts)
-            failed = comp_status in ("failed", "aborted", "cancelled", "canceled")
+            cancelled = comp_status in ("aborted", "cancelled", "canceled")
+            failed = cancelled or comp_status == "failed"
             builder.emit_compaction(
                 ts,
                 trigger="manual"
@@ -242,33 +241,10 @@ def _translate_v2_messages(
                 ),
                 error=normalize_error_info(msg.get("error")) if failed else None,
                 failed=failed,
+                stop_reason="cancelled" if cancelled else "errored",
             )
         elif mtype == "idle":
-            mapped = map_outcome_status(msg.get("outcome"))
-            raw_idle_err = msg.get("error")
-            idle_err = normalize_error_info(raw_idle_err) if raw_idle_err else None
-            if mapped == "completed":
-                builder.last_idle_outcome = "completed"
-                builder.terminal_status = builder.terminal_error = None
-            elif idle_err is not None:
-                builder.terminal_error = idle_err
-                err_status = terminal_status_for_error(raw_idle_err)
-                if mapped == "cancelled":
-                    builder.last_idle_outcome = mapped
-                elif err_status in ("context_limit", "cancelled") or not mapped:
-                    builder.terminal_status = err_status
-                    builder.last_idle_outcome = (
-                        None if err_status == "context_limit" else err_status
-                    )
-                else:
-                    builder.last_idle_outcome = mapped
-            elif mapped:
-                if mapped == "failed" and builder.terminal_status == "context_limit":
-                    builder.last_idle_outcome = None
-                else:
-                    if mapped != "failed":
-                        builder.terminal_error = None
-                    builder.last_idle_outcome = mapped
+            builder.record_idle_outcome(msg.get("outcome"), msg.get("error"))
         elif mtype == "agent-switched" and (new_agent := str(msg.get("agent") or "").strip()):
             builder.ensure_header(ts, agent_role=new_agent)
         elif mtype == "model-switched":
@@ -294,7 +270,7 @@ def _translate_v1_messages(
 
         if role == "user":
             builder.ensure_header(ts, cwd=msg_cwd)
-            builder.last_idle_outcome = builder.terminal_status = builder.terminal_error = None
+            builder.clear_terminal_state()
             content: list[dict[str, Any]] = []
             deferred_compactions: list[str] = []
             for p in parts:
@@ -337,7 +313,8 @@ def _translate_v1_messages(
         )
 
         # Group V1 parts into LLM turns delimited by `step-start` / `step-finish`.
-        # Keep trailing non-LLM `compaction`/`patch` parts attached so `is_last` stays accurate.
+        # Keep non-LLM `compaction`/`patch` parts attached to the preceding turn and carry
+        # leading `retry` parts forward so they aren't dropped or emitted as empty steps.
         turns: list[tuple[list[Mapping[str, Any]], Mapping[str, Any] | None]] = []
         cur_parts: list[Mapping[str, Any]] = []
         for p in parts:
@@ -346,8 +323,20 @@ def _translate_v1_messages(
             ptype = str(p.get("type") or "").lower()
             if ptype == "step-start":
                 if cur_parts:
-                    turns.append((cur_parts, None))
-                    cur_parts = []
+                    types = {str(cp.get("type") or "").lower() for cp in cur_parts}
+                    if types <= {"patch", "retry"}:
+                        if turns:
+                            turns[-1][0].extend(
+                                cp
+                                for cp in cur_parts
+                                if str(cp.get("type") or "").lower() == "patch"
+                            )
+                        cur_parts = [
+                            cp for cp in cur_parts if str(cp.get("type") or "").lower() == "retry"
+                        ]
+                    else:
+                        turns.append((cur_parts, None))
+                        cur_parts = []
             elif ptype == "step-finish":
                 turns.append((cur_parts, p))
                 cur_parts = []
@@ -547,8 +536,7 @@ def _translate_run_json_events(
                 errored_turn = True
                 errored_msg_id = msg_id or current_msg_id or None
                 builder.ensure_header(ts)
-                builder.terminal_status = terminal_status_for_error(raw_err)
-                builder.terminal_error = err_info
+                err_status = builder.record_error_outcome(raw_err, err_info)
                 acc.retry_count = 0
                 current_msg_id, turn_start_ts = None, ""
                 err_content = (
@@ -556,11 +544,7 @@ def _translate_run_json_events(
                     if err_info.get("message")
                     else None
                 )
-                err_stop = (
-                    builder.terminal_status
-                    if builder.terminal_status in ("cancelled", "context_limit")
-                    else "errored"
-                )
+                err_stop = err_status if err_status in ("cancelled", "context_limit") else "errored"
                 builder.emit_instant_step(
                     "oc-error",
                     ts,
@@ -579,7 +563,18 @@ def translate_opencode_session_to_atif_events(
 ) -> list[dict[str, Any]]:
     """Translate a normalized :class:`OpenCodeSessionPayload` into ATIF v2.0 event dicts."""
     raw_sid = str(payload.info.get("id") or "").strip()
-    eff_sid = session_id.strip() or raw_sid or fallback_id("opencode", payload.info)
+    eff_sid = (
+        session_id.strip()
+        or raw_sid
+        or fallback_id(
+            "opencode",
+            {
+                "info": payload.info,
+                "messages": payload.messages[:4],
+                "events": payload.events[:4],
+            },
+        )
+    )
     builder = _OpenCodeEventBuilder(
         session_id=eff_sid,
         trajectory_id=trajectory_id.strip() or raw_sid or eff_sid,
@@ -605,7 +600,7 @@ def translate_opencode_to_atif_events(
 ) -> list[dict[str, Any]]:
     """Parse and translate an OpenCode export JSON, export JSONL, or run JSONL into ATIF events."""
     del filename
-    payloads = parse_opencode_stream(raw, session_id_hint=session_id)
+    payloads = parse_opencode_stream(raw)
     multi = len(payloads) > 1
     out: list[dict[str, Any]] = []
     for payload in payloads:

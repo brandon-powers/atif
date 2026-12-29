@@ -31,7 +31,7 @@ import pytest
 
 from atif import adapters
 from atif.adapters.opencode import store as oc_store
-from atif.adapters.protocol import SessionRef
+from atif.adapters.protocol import ConvertOptions, SessionRef
 from atif.cli import main as cli_main
 from atif.errors import UnsupportedFormatError
 
@@ -294,9 +294,15 @@ def test_store_safety_wal_dedup_and_env(tmp_path: Path, monkeypatch: pytest.Monk
         _sql(
             dedup_dir / name,
             f"{v2_min_ddl}INSERT INTO session_v2 VALUES "
-            f"('ses_shared', 'p', 't={t_upd}', '{{}}', 1000, {t_upd}, '{{}}');",
+            f"('ses_shared', 'p', 't={t_upd}', '{{}}', 1000, {t_upd}, '{{}}');"
+            "INSERT INTO session_message VALUES "
+            f"('m1', 'ses_shared', 1, 'user', 1000, '{{\"text\":\"hi\"}}');"
+            "INSERT INTO session_v2 VALUES "
+            f"('ses_empty', 'p', 'empty', '{{}}', 1000, {t_upd}, '{{}}');",
         )
-    assert _discover_map(dedup_dir)["ses_shared"].extra["title"] == "t=9999999999"
+    dedup_refs = _discover_map(dedup_dir)
+    assert dedup_refs["ses_shared"].extra["title"] == "t=9999999999"
+    assert "ses_empty" not in dedup_refs
 
     # Relative $OPENCODE_DB resolves against data root; missing returns []; rel XDG ignored.
     data_root = tmp_path / "xdg" / "opencode"
@@ -350,11 +356,8 @@ def test_sqlite_errors_and_global_vcs(tmp_path: Path, capsys: pytest.CaptureFixt
     assert envs and envs[0].vcs is None
 
 
-def test_store_rofs_fallback_and_error_wrapping(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Covers ROFS immutable=1 WAL warning, iter_events wrapping, :memory:, and close cleanup."""
-    # 1. ROFS error with non-empty -wal triggers immutable=1 fallback + RuntimeWarning.
+def test_store_rofs_fallback_and_warnings(tmp_path: Path) -> None:
+    """ROFS errors with non-empty -wal fall back to immutable=1 with a warning only on success."""
     rofs_db = tmp_path / "rofs.db"
     _create_v2_db(rofs_db, with_part_table=True)
     rofs_db.with_name("rofs.db-wal").write_bytes(b"wal-frame-bytes")
@@ -375,7 +378,6 @@ def test_store_rofs_fallback_and_error_wrapping(
         pass
     assert len(seen_uris) == 2 and "immutable=1" in seen_uris[1]
 
-    # Failed immutable=1 fallback must NOT emit a misleading RuntimeWarning.
     with (
         patch(
             "atif.adapters.opencode.store._open_ro_conn",
@@ -388,14 +390,19 @@ def test_store_rofs_fallback_and_error_wrapping(
         oc_store._connect_readonly(rofs_db)
     assert not caught
 
-    # 2. OPENCODE_DB=":memory:" returns []; unknown/unscoped session raises FileNotFoundError.
+
+def test_store_env_and_missing_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """OPENCODE_DB=':memory:' returns []; unknown/unscoped sessions raise FileNotFoundError."""
     monkeypatch.setenv("OPENCODE_DB", ":memory:")
     assert oc_store.resolve_opencode_db_paths(None, ("~/.local/share/opencode",)) == []
     monkeypatch.delenv("OPENCODE_DB", raising=False)
+    assert oc_store.resolve_opencode_db_paths(None, ()) == []
 
+    db_path = tmp_path / "valid.db"
+    _create_v2_db(db_path, with_part_table=True)
     other_db = tmp_path / "other.db"
     other_db.write_bytes(b"corrupt")
-    direct = _single_store(rofs_db)
+    direct = _single_store(db_path)
     with closing(direct):
         for ref in (
             SessionRef(session_id="ses_missing", agent="opencode"),
@@ -403,9 +410,19 @@ def test_store_rofs_fallback_and_error_wrapping(
         ):
             with pytest.raises(FileNotFoundError):
                 list(direct.iter_events(ref))
+        ref_ok = direct.discover()[0]
+        ov = list(
+            direct.iter_events(
+                ref_ok, options=ConvertOptions(session_id="custom-s", trajectory_id="custom-t")
+            )
+        )
+        assert ov and ov[0]["trajectory_id"] == "custom-t"
+        assert ov[0]["session_id"] == "custom-s"
     assert direct._session_index == {}
 
-    # 3. In-place part update bumps etag; symlinked DB uses hint fast-path; snapshot rolls back.
+
+def test_store_symlink_fastpath_and_etag_updates(tmp_path: Path) -> None:
+    """In-place part update bumps etag; symlinked DB uses hint fast-path and rolls back tx."""
     in_place_db = tmp_path / "inplace.db"
     _create_v2_db(in_place_db, with_part_table=True)
     sym_db = tmp_path / "sym-opencode.db"
@@ -431,9 +448,11 @@ def test_store_rofs_fallback_and_error_wrapping(
         patch.object(fresh_sym, "discover", side_effect=AssertionError("should use fast-path")),
     ):
         assert list(fresh_sym.iter_events(ref_after))
-        assert all(not c.in_transaction for c in fresh_sym._conns.values())
+        assert all(not c.in_transaction for c, _ in fresh_sym._conns.values())
 
-    # Nullable session_message.type falls back to data.type and time:{} backfills created.
+
+def test_store_v2_schema_edge_cases(tmp_path: Path) -> None:
+    """Covers NULL/empty/mixed-case type, NULL seq, fork_boundary, split vs inline, project."""
     null_type_db = tmp_path / "null_type.db"
     _sql(
         null_type_db,
@@ -441,43 +460,57 @@ def test_store_rofs_fallback_and_error_wrapping(
         "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, "
         "time_created INTEGER, data TEXT);"
         "INSERT INTO session_v2 VALUES ('ses_nt', 1730282400000);"
-        "INSERT INTO session_message VALUES ('m1', 'ses_nt', NULL, 1730282401000, "
-        '\'{"type":"user","text":"from data.type","time":{}}\');',
+        "INSERT INTO session_message VALUES "
+        "('m1', 'ses_nt', NULL, 1730282401000, "
+        '\'{"type":"user","text":"from data.type","time":{}}\'),'
+        "('m2', 'ses_nt', '', 1730282402000, "
+        '\'{"type":"user","text":"from empty col","time":{}}\');',
     )
     with adapters.open_store("opencode", location=null_type_db) as store:
-        nt_step = store.load("ses_nt").trajectories[0].steps[0]
-    assert nt_step.content[0].text == "from data.type"
-    assert nt_step.start_time == "2024-10-30T10:00:01Z"
+        nt_steps = store.load("ses_nt").trajectories[0].steps
+    assert [s.content[0].text for s in nt_steps] == ["from data.type", "from empty col"]
+    assert nt_steps[0].start_time == "2024-10-30T10:00:01Z"
 
-    # NULL seq sorts after numbered seqs; plain-string fork_boundary preserved;
-    # split session_part wins over inline content; NaN values are scrubbed.
     edge_db = tmp_path / "edge_v2.db"
     _sql(
         edge_db,
-        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, fork_session_id TEXT, "
-        "fork_boundary TEXT, time_created INTEGER);"
+        "CREATE TABLE project (vcs TEXT, worktree TEXT);"
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, "
+        "fork_session_id TEXT, fork_boundary TEXT, time_created INTEGER);"
         "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, "
         "type TEXT, time_created INTEGER, data TEXT);"
         "CREATE TABLE session_part (session_id TEXT, message_id TEXT, ordinal INTEGER, "
         "data TEXT);"
-        "INSERT INTO session_v2 VALUES ('ses_ed', 'ses_parent', 'msg_cut', 1730282400000);"
+        "INSERT INTO session_v2 VALUES "
+        "('ses_ed', 'p_noid', '   ', '   ', 'msg_cut', 1730282400000);"
         "INSERT INTO session_message VALUES "
         "('m1', 'ses_ed', 1, 'user', 1730282401000, '{\"text\":\"FIRST\"}'),"
-        "('m2', 'ses_ed', 2, 'assistant', 1730282402000, "
+        "('m2', 'ses_ed', 2, 'Assistant', 1730282402000, "
         '\'{"model":{"id":"m","providerID":"p"},"content":[{"type":"text","text":"INLINE"}],'
         '"cost":NaN}\'),'
         "('m3', 'ses_ed', NULL, 'user', 1730282403000, '{\"text\":\"THIRD\"}');"
         "INSERT INTO session_part VALUES "
         '(\'ses_ed\', \'m2\', 0, \'{"type":"text","text":"SPLIT"}\');',
     )
+    edge_ref = _discover_map(edge_db)["ses_ed"]
+    assert edge_ref.parent_session_id is None and "fork_session_id" not in edge_ref.extra
     with adapters.open_store("opencode", location=edge_db) as store:
         ed_traj = store.load("ses_ed").trajectories[0]
     assert [s.content[0].text for s in ed_traj.steps] == ["FIRST", "SPLIT", "THIRD"]
-    assert ed_traj.trajectory.extensions is not None
-    assert ed_traj.trajectory.extensions["ai.opencode"]["fork_boundary"] == "msg_cut"
 
-    # 4. Corrupt table B-tree page (intact sqlite_master) raises ValueError on explicit single DB,
-    #    and is isolated alongside corrupt/missing-id DBs in multi-DB directory discovery.
+    # Plain-string fork_boundary is preserved when fork_session_id is non-empty.
+    _sql(
+        edge_db,
+        "UPDATE session_v2 SET fork_session_id = 'ses_parent' WHERE id = 'ses_ed';",
+    )
+    with adapters.open_store("opencode", location=edge_db) as store:
+        ed_traj2 = store.load("ses_ed").trajectories[0]
+    assert ed_traj2.trajectory.extensions is not None
+    assert ed_traj2.trajectory.extensions["ai.opencode"]["fork_boundary"] == "msg_cut"
+
+
+def test_store_corruption_and_overflow_guards(tmp_path: Path) -> None:
+    """Corrupt B-trees, missing id columns, overflow epochs, and post-discover corruption."""
     btree_db = tmp_path / "corrupt_btree.db"
     _create_v2_db(btree_db, with_part_table=True)
     with closing(sqlite3.connect(btree_db)) as bc:
@@ -511,13 +544,10 @@ def test_store_rofs_fallback_and_error_wrapping(
             "ses_x", "opencode", extra={"db_path": str(no_id_db.resolve()), "schema": "v2"}
         )
         list(s.iter_events(ref))
-    assert oc_store.resolve_opencode_db_paths(None, ()) == []
 
-    # 5. Overflow / non-finite epoch guards.
     assert oc_store._epoch_ms_to_sec(10**400) is None
     assert oc_store._epoch_ms_to_sec(float("inf")) is None
 
-    # 6. Corrupt DB read during iter_events wraps sqlite3.Error as ValueError.
     corrupt_after_db = tmp_path / "corrupt_after.db"
     _create_v2_db(corrupt_after_db, with_part_table=True)
     target_ref = _discover_map(corrupt_after_db)["ses_root_v2"]
@@ -557,7 +587,7 @@ def test_sqlite_wal_concurrent_writer_snapshot(tmp_path: Path) -> None:
                 dumped = json.dumps(list(store.iter_events(root_ref)))
             assert not caught and root_ref.extra["title"] == "Inspect repository"
             assert "committed wal frame" in dumped and "uncommitted dirty" not in dumped
-            assert store._conns and all(not c.in_transaction for c in store._conns.values())
+            assert store._conns and all(not c.in_transaction for c, _ in store._conns.values())
         finally:
             if writer.in_transaction:
                 writer.execute("ROLLBACK")

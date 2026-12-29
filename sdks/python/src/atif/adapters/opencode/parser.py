@@ -24,9 +24,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from atif.adapters._common._helpers import (
-    is_opencode_export_shape,
-    is_opencode_v1_message,
-    is_opencode_v2_message,
     normalize_timestamp,
     parse_json_or_jsonl,
 )
@@ -34,9 +31,31 @@ from atif.errors import UnsupportedFormatError
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SQLITE_STREAM_MSG = (
-    "OpenCode SQLite database detected; pass '--session <id>' or use "
-    "'atif sync --from opencode --in <path>' instead of converting the .db file directly."
+    "OpenCode SQLite database detected; use 'atif convert --from opencode --session <id>' "
+    "or 'atif sync --from opencode --in <path>' instead of converting the .db file directly."
 )
+
+_OPENCODE_V2_MESSAGE_TYPES = frozenset(
+    {
+        "user",
+        "assistant",
+        "synthetic",
+        "system",
+        "skill",
+        "shell",
+        "compaction",
+        "idle",
+        "agent-switched",
+        "model-switched",
+        "location-switched",
+    }
+)
+_OPENCODE_V2_CONTROL_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "idle": ("outcome", "error"),
+    "agent-switched": ("agent",),
+    "model-switched": ("model",),
+    "location-switched": ("location",),
+}
 
 # `opencode run --format json` NDJSON event types (packages/cli/src/run/noninteractive.ts).
 RUN_JSON_EVENT_TYPES = frozenset(
@@ -140,6 +159,66 @@ def _is_excluded_object(obj: Mapping[str, Any]) -> bool:
         "summary",
         "progress",
     )
+
+
+def is_opencode_v1_message(msg: Any) -> bool:
+    """Return ``True`` when ``msg`` resembles an OpenCode v1 ``{info, parts}`` message."""
+    if not isinstance(msg, Mapping):
+        return False
+    info, parts = msg.get("info"), msg.get("parts")
+    if not isinstance(info, Mapping) or not isinstance(parts, list):
+        return False
+    if info.get("role") not in ("user", "assistant"):
+        return False
+    if any(k in info for k in ("sessionID", "modelID", "providerID")):
+        return True
+    msg_id = str(info.get("id") or "")
+    return msg_id.startswith("msg_") and len(msg_id) > 4
+
+
+def is_opencode_v2_message(msg: Any) -> bool:
+    """Return ``True`` when ``msg`` resembles an OpenCode v2 ``SessionMessage`` record."""
+    if not isinstance(msg, Mapping):
+        return False
+    mtype = msg.get("type")
+    if not isinstance(mtype, str) or mtype not in _OPENCODE_V2_MESSAGE_TYPES:
+        return False
+    msg_id = str(msg.get("id") or "")
+    time_obj = msg.get("time")
+    has_oc_time = isinstance(time_obj, Mapping) and bool(
+        normalize_opencode_timestamp(time_obj.get("created"))
+    )
+    if msg_id.startswith("msg_") and len(msg_id) > 4 and has_oc_time:
+        return True
+    if (
+        mtype == "assistant"
+        and isinstance(msg.get("model"), Mapping)
+        and "providerID" in msg["model"]
+        and isinstance(msg.get("content"), list)
+    ):
+        return True
+    req_keys = _OPENCODE_V2_CONTROL_REQUIRED_KEYS.get(mtype)
+    return bool(req_keys and has_oc_time and any(k in msg for k in req_keys))
+
+
+def is_opencode_export_shape(obj: Mapping[str, Any]) -> bool:
+    """Return ``True`` when ``obj`` resembles an OpenCode v1/v2 session export object."""
+    info, messages = obj.get("info"), obj.get("messages")
+    if not isinstance(info, Mapping) or not isinstance(messages, list):
+        return False
+    sid = str(info.get("id") or "")
+    has_ses_id = sid.startswith("ses_") and len(sid) > 4
+    time_obj = info.get("time")
+    has_info_shape = (
+        ("projectID" in info or "directory" in info or isinstance(info.get("location"), Mapping))
+        and isinstance(time_obj, Mapping)
+        and bool(normalize_opencode_timestamp(time_obj.get("created")))
+    )
+    if has_ses_id and (has_info_shape or not messages):
+        return True
+    if any(is_opencode_v1_message(m) or is_opencode_v2_message(m) for m in messages[:8]):
+        return True
+    return has_info_shape and any(k in info for k in ("slug", "tokens", "cost"))
 
 
 def _looks_like_export_object(obj: Mapping[str, Any]) -> bool:
@@ -291,16 +370,20 @@ def _run_session_id(obj: Mapping[str, Any]) -> str:
     return raw
 
 
+def _export_payload_from_mapping(item: Mapping[str, Any]) -> OpenCodeSessionPayload:
+    info = dict(item.get("info") or {})
+    messages = [dict(m) for m in (item.get("messages") or []) if isinstance(m, Mapping)]
+    return OpenCodeSessionPayload(_classify_export_schema(info, messages), info, messages)
+
+
 def parse_opencode_stream(
     raw: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
-    *,
-    session_id_hint: str = "",
 ) -> list[OpenCodeSessionPayload]:
     """Parse an OpenCode export JSON, export JSONL, or ``run --format json`` NDJSON stream."""
-    del session_id_hint
     if isinstance(raw, (bytes, bytearray)) and bytes(raw[:16]) == _SQLITE_MAGIC:
         raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
-    doc, lines, _ = parse_json_or_jsonl(raw)
+    normalized = decode_raw_text(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    doc, lines, _ = parse_json_or_jsonl(normalized)
     if doc is not None:
         lines = [doc]
     if not lines:
@@ -311,11 +394,7 @@ def parse_opencode_stream(
 
     for item in lines:
         if _looks_like_export_object(item):
-            info = dict(item.get("info") or {})
-            messages = [dict(m) for m in (item.get("messages") or []) if isinstance(m, Mapping)]
-            exports.append(
-                OpenCodeSessionPayload(_classify_export_schema(info, messages), info, messages)
-            )
+            exports.append(_export_payload_from_mapping(item))
         elif _looks_like_run_json_line(item):
             grouped_run.setdefault(_run_session_id(item), []).append(item)
 
@@ -345,7 +424,7 @@ def _iter_json_lines(stream: Any) -> Any:
             yield obj
 
 
-def iter_opencode_stream_payloads(stream: Any, *, session_id_hint: str = "") -> tuple[bool, Any]:
+def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
     """Stream ``stream`` line-by-line, returning ``(multi_session, payloads_or_raw_bytes)``.
 
     Returns ``(False, raw_bytes)`` when the first non-empty line is not a single-line JSON object
@@ -377,18 +456,16 @@ def iter_opencode_stream_payloads(stream: Any, *, session_id_hint: str = "") -> 
                 grouped_tail.setdefault(_run_session_id(obj), []).append(obj)
 
         def _yield_exports() -> Any:
-            yield from parse_opencode_stream(first_obj, session_id_hint=session_id_hint)
+            yield _export_payload_from_mapping(first_obj)
             if second_export is not None:
-                yield from parse_opencode_stream(second_export, session_id_hint=session_id_hint)
+                yield _export_payload_from_mapping(second_export)
                 for obj in _iter_json_lines(stream):
                     if _looks_like_export_object(obj):
-                        yield from parse_opencode_stream(obj, session_id_hint=session_id_hint)
+                        yield _export_payload_from_mapping(obj)
                     elif _looks_like_run_json_line(obj):
                         grouped_tail.setdefault(_run_session_id(obj), []).append(obj)
             for key in list(grouped_tail):
-                yield from parse_opencode_stream(
-                    grouped_tail.pop(key), session_id_hint=session_id_hint
-                )
+                yield OpenCodeSessionPayload("run-json", {"id": key}, events=grouped_tail.pop(key))
 
         return (second_export is not None or bool(grouped_tail)), _yield_exports()
 
@@ -402,9 +479,9 @@ def iter_opencode_stream_payloads(stream: Any, *, session_id_hint: str = "") -> 
 
     def _yield_groups() -> Any:
         for exp in trailing_exports:
-            yield from parse_opencode_stream(exp, session_id_hint=session_id_hint)
+            yield _export_payload_from_mapping(exp)
         for key in list(grouped):
-            yield from parse_opencode_stream(grouped.pop(key), session_id_hint=session_id_hint)
+            yield OpenCodeSessionPayload("run-json", {"id": key}, events=grouped.pop(key))
 
     return ((len(trailing_exports) + len(grouped)) > 1), _yield_groups()
 
@@ -414,6 +491,9 @@ __all__ = [
     "RUN_JSON_PART_TYPES",
     "OpenCodeSessionPayload",
     "decode_raw_text",
+    "is_opencode_export_shape",
+    "is_opencode_v1_message",
+    "is_opencode_v2_message",
     "iter_opencode_stream_payloads",
     "looks_like_opencode",
     "normalize_opencode_timestamp",

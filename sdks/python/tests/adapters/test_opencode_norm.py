@@ -363,6 +363,11 @@ def test_metrics_and_duration_normalization() -> None:
     assert flat_cache is not None and flat_cache["cache_read_tokens"] == 40
     assert flat_cache["input_tokens"] == 140
 
+    huge_cost = extract_opencode_metrics({"input": 1, "output": 1}, cost=10**400)
+    assert huge_cost is not None and "cost_usd" not in huge_cost
+    huge_to = normalize_opencode_action("bash", {"command": "echo", "timeout": 10**400})
+    assert huge_to is not None and "timeout_ms" not in huge_to["shell_command"]
+
     for start, end in (
         (0, 1761818400000),
         (-5, 1000),

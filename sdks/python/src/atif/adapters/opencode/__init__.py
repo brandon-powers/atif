@@ -79,7 +79,7 @@ class OpenCodeAdapter:
         """Yield ATIF v2.0 ``EventRecord`` dicts parsed from an OpenCode export or JSONL stream."""
         opts = options or ConvertOptions()
         sid_opt, tid_opt = opts.session_id or "", opts.trajectory_id or ""
-        multi, payloads_or_raw = iter_opencode_stream_payloads(stream, session_id_hint=sid_opt)
+        multi, payloads_or_raw = iter_opencode_stream_payloads(stream)
         if isinstance(payloads_or_raw, (bytes, bytearray)):
             yield from translate_opencode_to_atif_events(
                 payloads_or_raw,
