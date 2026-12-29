@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -26,7 +27,7 @@ from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.discovery import make_file_session_ref
 from atif.adapters.protocol import PathLike, SessionRef
 
-from .norm import as_str, load_json
+from .norm import as_str, load_json_dict, root_session_id, vcs_from_project
 from .parser import OpenCodeSessionPayload
 
 _SESSION = "session"
@@ -39,18 +40,17 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         raw = path.read_text(encoding="utf-8")
     except OSError:
         return None
-    val = load_json(raw)
-    return val if isinstance(val, dict) else None
+    return load_json_dict(raw)
 
 
-def _is_dir(path: Path) -> bool:
+def is_dir(path: Path) -> bool:
     try:
         return path.is_dir()
     except OSError:
         return False
 
 
-def _is_file(path: Path) -> bool:
+def is_file(path: Path) -> bool:
     try:
         return path.is_file()
     except OSError:
@@ -59,7 +59,7 @@ def _is_file(path: Path) -> bool:
 
 def is_storage_root(path: Path) -> bool:
     """Return ``True`` when ``path`` is a pre-1.2 ``storage/`` directory."""
-    return _is_dir(path / _SESSION) and _is_dir(path / _MESSAGE)
+    return is_dir(path / _SESSION) and is_dir(path / _MESSAGE)
 
 
 def storage_root_for(path: Path) -> Path | None:
@@ -69,7 +69,7 @@ def storage_root_for(path: Path) -> Path | None:
     except OSError:
         return None
     candidates = [resolved]
-    if _is_file(resolved):
+    if is_file(resolved):
         candidates.append(resolved.parent)
     for start in candidates:
         cur = start
@@ -86,7 +86,7 @@ def storage_root_for(path: Path) -> Path | None:
 
 def session_file_for(path: Path) -> Path | None:
     """Return ``path`` when it is a ``storage/session/<project>/<session>.json`` file."""
-    if not _is_file(path) or path.suffix != ".json":
+    if not is_file(path) or path.suffix != ".json":
         return None
     root = storage_root_for(path)
     if root is None:
@@ -101,15 +101,23 @@ def session_file_for(path: Path) -> Path | None:
     return None
 
 
-def _listdir(directory: Path) -> list[Path]:
+def listdir(directory: Path, *, warn: bool = False) -> list[Path]:
     try:
         return sorted(directory.iterdir())
-    except OSError:
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if warn:
+            warnings.warn(
+                f"Unable to read OpenCode data directory {directory}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return []
 
 
 def _json_files(directory: Path) -> list[Path]:
-    return [p for p in _listdir(directory) if p.suffix == ".json" and _is_file(p)]
+    return [p for p in listdir(directory) if p.suffix == ".json" and is_file(p)]
 
 
 def _fill_ids(record: dict[str, Any], **ids: str) -> dict[str, Any]:
@@ -122,8 +130,8 @@ def _fill_ids(record: dict[str, Any], **ids: str) -> dict[str, Any]:
 
 def _session_files(root: Path) -> list[Path]:
     found: list[Path] = []
-    for project in _listdir(root / _SESSION):
-        if _is_dir(project):
+    for project in listdir(root / _SESSION):
+        if is_dir(project):
             found.extend(_json_files(project))
     return found
 
@@ -192,7 +200,11 @@ def load_folder_session(root: Path, session_id: str) -> OpenCodeSessionPayload:
         "v1",
         info,
         messages,
-        vcs=_project_vcs(root, as_str(info.get("projectID"))),
+        vcs=(
+            vcs_from_project(_read_json(root / "project" / f"{project_id}.json"))
+            if (project_id := as_str(info.get("projectID")))
+            else None
+        ),
         root_id=_root_id(root, session_id),
     )
 
@@ -208,28 +220,14 @@ def load_folder_session_from_path(path: Path) -> OpenCodeSessionPayload | None:
     return load_folder_session(root, session.stem)
 
 
-def _project_vcs(root: Path, project_id: str) -> dict[str, Any] | None:
-    if not project_id:
-        return None
-    project = _read_json(root / "project" / f"{project_id}.json")
-    if not project:
-        return None
-    if system := as_str(project.get("vcs")):
-        return {"system": system, "root_dir": as_str(project.get("worktree"))}
-    return None
-
-
 def _root_id(root: Path, session_id: str) -> str:
-    seen = {session_id}
-    current = session_id
-    while True:
-        session_path = next((p for p in _session_files(root) if p.stem == current), None)
-        info = _read_json(session_path) if session_path else None
-        parent = as_str(info.get("parentID")) if info else ""
-        if not parent or parent in seen:
-            return current
-        seen.add(parent)
-        current = parent
+    sessions = {path.stem: path for path in _session_files(root)}
+
+    def parent_of(sid: str) -> str:
+        info = _read_json(sessions[sid]) if sid in sessions else None
+        return as_str(info.get("parentID")) if info else ""
+
+    return root_session_id(session_id, parent_of)
 
 
 def _ref(agent: str, root: Path, session_path: Path) -> SessionRef | None:
@@ -313,7 +311,10 @@ def find_folder_sessions(
 __all__ = [
     "find_folder_sessions",
     "folder_session_files",
+    "is_dir",
+    "is_file",
     "is_storage_root",
+    "listdir",
     "load_folder_session",
     "load_folder_session_from_path",
     "session_file_for",

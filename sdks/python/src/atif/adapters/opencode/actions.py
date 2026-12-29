@@ -24,7 +24,7 @@ from atif.adapters._common._helpers import first_present
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.canonical_mcp import clean_mcp_server_name
 
-from .norm import as_mapping, as_seq, as_str, exit_code, nn_int
+from .norm import as_mapping, as_maps, as_seq, as_str, exit_code, nn_int
 
 SHELL_TOOLS = frozenset({"bash", "shell"})
 
@@ -98,7 +98,7 @@ def _normalize_args(tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
 
 def _file_changes(meta: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     """Return per-file change records from V1 and V2 edit metadata."""
-    if changes := [f for f in as_seq(meta.get("files")) if isinstance(f, Mapping)]:
+    if changes := as_maps(meta.get("files")):
         return changes
     if results := as_seq(meta.get("results")):  # legacy V1 multiedit
         diffs = [as_str(as_mapping(r).get("diff")) for r in results]

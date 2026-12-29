@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from atif.adapters._common._helpers import format_iso, parse_iso_time, safe_optional_int
@@ -87,6 +87,11 @@ def as_seq(val: Any) -> Sequence[Any]:
 def as_str(val: Any) -> str:
     """Return a stripped string for str values, else ``""``."""
     return val.strip() if isinstance(val, str) else ""
+
+
+def as_maps(val: Any) -> list[Mapping[str, Any]]:
+    """Return the mapping items of a list or tuple."""
+    return [item for item in as_seq(val) if isinstance(item, Mapping)]
 
 
 def nn_int(val: Any) -> int | None:
@@ -427,6 +432,36 @@ def load_json(text: str) -> Any:
         return _DECODER.decode(text)
     except (ValueError, RecursionError):
         return None
+
+
+def load_json_dict(text: str) -> dict[str, Any] | None:
+    """Decode JSON text into an object, or ``None`` when it is not a dict."""
+    val = load_json(text)
+    return val if isinstance(val, dict) else None
+
+
+def json_object(raw: Any) -> dict[str, Any]:
+    """Decode a JSON object string, returning ``{}`` when it is missing or invalid."""
+    return (load_json_dict(raw) or {}) if isinstance(raw, str) else {}
+
+
+def vcs_from_project(project: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Return ``{system, root_dir}`` from an OpenCode project record."""
+    if project and (system := as_str(project.get("vcs"))):
+        return {"system": system, "root_dir": as_str(project.get("worktree"))}
+    return None
+
+
+def root_session_id(session_id: str, parent_of: Callable[[str], str]) -> str:
+    """Walk ``parent_of`` to the root session, stopping on a cycle."""
+    seen = {session_id}
+    current = session_id
+    while parent := parent_of(current):
+        if parent in seen:
+            return current
+        seen.add(parent)
+        current = parent
+    return current
 
 
 def decode_opencode_text(raw: str | bytes | bytearray) -> str:

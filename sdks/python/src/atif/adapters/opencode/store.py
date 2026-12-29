@@ -21,7 +21,7 @@ import os
 import sqlite3
 import warnings
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -31,10 +31,23 @@ from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.discovery import make_file_session_ref, walk_session_files
 from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef, StoreOpenError
 
-from .folder import session_file_for
-from .norm import MEDIA_REF_RE, as_seq, as_str, load_json, looks_like_opencode
+from .folder import is_dir, is_file, listdir, load_folder_session, session_file_for
+from .norm import (
+    MEDIA_REF_RE,
+    as_seq,
+    as_str,
+    json_object,
+    looks_like_opencode,
+    root_session_id,
+    vcs_from_project,
+)
 from .parser import SQLITE_MAGIC, OpenCodeSessionPayload
-from .translator import AGENT_NAME, child_action_ids, translate_opencode_session_to_atif_events
+from .translator import (
+    AGENT_NAME,
+    V2_STEP_TYPES,
+    child_action_ids,
+    translate_opencode_session_to_atif_events,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +61,7 @@ class _Schema:
 _V2 = _Schema("v2", "session_v2", "session_message", "session_part")
 _V1 = _Schema("v1", "session", "message", "part")
 _SCHEMAS = {s.name: s for s in (_V2, _V1)}
-_V2_STEPS = "'user','assistant','synthetic','system','skill','shell','compaction'"
+_V2_STEPS = ",".join(f"'{name}'" for name in V2_STEP_TYPES)
 
 
 def _open(db: Path, flags: str) -> sqlite3.Connection:
@@ -99,38 +112,12 @@ def _connect_readonly(db: Path) -> sqlite3.Connection:
         return conn
 
 
-def _json(raw: Any) -> dict[str, Any]:
-    val = load_json(raw) if isinstance(raw, str) else None
-    return val if isinstance(val, dict) else {}
-
-
 def _is_sqlite(path: Path) -> bool:
     try:
         with path.open("rb") as fh:
             return fh.read(16) == SQLITE_MAGIC
     except OSError:
         return False
-
-
-def is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-
-def _listdir(directory: Path) -> list[Path]:
-    try:
-        return sorted(directory.iterdir())
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        warnings.warn(
-            f"Unable to read OpenCode data directory {directory}: {exc}",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return []
 
 
 def default_data_dirs(default_locations: Sequence[str]) -> list[Path]:
@@ -147,12 +134,10 @@ def resolve_opencode_db_paths(
     """Resolve existing OpenCode SQLite files the way OpenCode's ``databasePath`` does."""
     if location is not None:
         loc = Path(location).expanduser()
-        try:
-            is_dir = loc.is_dir()
-        except OSError:
-            is_dir = False
         candidates = (
-            [p for p in _listdir(loc) if p.suffix in (".db", ".sqlite")] if is_dir else [loc]
+            [p for p in listdir(loc, warn=True) if p.suffix in (".db", ".sqlite")]
+            if is_dir(loc)
+            else [loc]
         )
     elif env_db := os.environ.get("OPENCODE_DB", "").strip():
         if env_db == ":memory:" or not default_locations:
@@ -163,7 +148,7 @@ def resolve_opencode_db_paths(
         candidates = [
             p
             for root in default_data_dirs(default_locations)
-            for p in _listdir(root)
+            for p in listdir(root, warn=True)
             if p.name == "opencode.db" or (p.name.startswith("opencode-") and p.suffix == ".db")
         ]
     seen: dict[str, Path] = {}
@@ -221,7 +206,7 @@ class _Database:
         state: dict[str, Any] = {}
         if "kv" in self.tables:
             row = self.conn.execute("SELECT value FROM kv WHERE key = 'migration.v1-v2'").fetchone()
-            state = _json(row["value"]) if row else {}
+            state = json_object(row["value"]) if row else {}
         if state.get("phase") == "completed":
             return None
         clause = "s.id NOT IN (SELECT id FROM session_v2)"
@@ -300,7 +285,7 @@ class _Database:
             for prow in self.conn.execute(
                 f"SELECT * FROM {schema.part} WHERE session_id = ? ORDER BY {order}", (sid,)
             ):
-                if part := _json(prow["data"]):
+                if part := json_object(prow["data"]):
                     # V1 dumps keep the bracket id on the row, not inside ``data``.
                     if not is_v2 and not part.get("id") and prow["id"]:
                         part["id"] = str(prow["id"])
@@ -310,7 +295,7 @@ class _Database:
         for mrow in self.conn.execute(
             f"SELECT * FROM {schema.message} WHERE session_id = ? ORDER BY {order}", (sid,)
         ):
-            data = {**_json(mrow["data"]), "id": mrow["id"]}
+            data = {**json_object(mrow["data"]), "id": mrow["id"]}
             if is_v2:
                 data["type"] = mrow["type"]
                 if data["type"] == "assistant":
@@ -328,25 +313,19 @@ class _Database:
         )
 
     def _root(self, sid: str, schema: _Schema) -> str:
-        seen = {sid}
-        while True:
+        def parent_of(current: str) -> str:
             row = self.conn.execute(
-                f"SELECT parent_id FROM {schema.session} WHERE id = ?", (sid,)
+                f"SELECT parent_id FROM {schema.session} WHERE id = ?", (current,)
             ).fetchone()
-            parent = as_str(row["parent_id"]) if row else ""
-            if not parent or parent in seen:
-                return sid
-            seen.add(parent)
-            sid = parent
+            return as_str(row["parent_id"]) if row else ""
+
+        return root_session_id(sid, parent_of)
 
     def _vcs(self, project_id: Any) -> dict[str, Any] | None:
         if not project_id or "project" not in self.tables:
             return None
         row = self.conn.execute("SELECT * FROM project WHERE id = ?", (project_id,)).fetchone()
-        proj = dict(row) if row else {}
-        if system := as_str(proj.get("vcs")):
-            return {"system": system, "root_dir": as_str(proj.get("worktree"))}
-        return None
+        return vcs_from_project(dict(row) if row else None)
 
     def _hydrate(self, msg: dict[str, Any]) -> None:
         files = list(as_seq(msg.get("files")))
@@ -402,11 +381,11 @@ def _session_info(row: dict[str, Any], is_v2: bool) -> dict[str, Any]:
     }
     if any(v is not None for v in (tokens["input"], tokens["output"], tokens["reasoning"])):
         info["tokens"] = tokens
-    if model := _json(row.get("model")):
+    if model := json_object(row.get("model")):
         info["model"] = model
     if is_v2:
         info["location"] = {"directory": row.get("directory") or ""}
-        if row.get("fork_session_id") and (boundary := _json(row.get("fork_boundary"))):
+        if row.get("fork_session_id") and (boundary := json_object(row.get("fork_boundary"))):
             info["fork"] = {"sessionID": str(row["fork_session_id"]), "boundary": boundary}
     elif row.get("share_url"):
         info["share"] = {"url": str(row["share_url"])}
@@ -486,9 +465,9 @@ class OpenCodeStoreSession:
             try:
                 payload = db.load(ref.session_id, schema)
                 if parent := as_str(payload.info.get("parentID")):
-                    payload.parent_action_id = self._child_actions(db, schema, parent).get(
-                        ref.session_id, ""
-                    )
+                    payload.parent_action_id = self._cached_child_actions(
+                        (str(db.path), parent), lambda: db.load(parent, schema)
+                    ).get(ref.session_id, "")
             finally:
                 if db.conn.in_transaction:
                     db.conn.execute("ROLLBACK")
@@ -499,33 +478,18 @@ class OpenCodeStoreSession:
         )
 
     def _folder_events(self, ref: SessionRef, opts: ConvertOptions) -> Iterator[dict[str, Any]]:
-        from .folder import load_folder_session
-
         storage = as_str(ref.extra.get("storage"))
         if not storage:
             raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
         root = Path(storage)
         payload = load_folder_session(root, ref.session_id)
         if parent := as_str(payload.info.get("parentID")):
-            payload.parent_action_id = self._folder_child_actions(root, parent).get(
-                ref.session_id, ""
-            )
+            payload.parent_action_id = self._cached_child_actions(
+                (str(root), parent), lambda: load_folder_session(root, parent)
+            ).get(ref.session_id, "")
         yield from translate_opencode_session_to_atif_events(
             payload, session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
         )
-
-    def _folder_child_actions(self, root: Path, parent: str) -> dict[str, str]:
-        from .folder import load_folder_session
-
-        cache = (str(root), parent)
-        if cache not in self._children:
-            try:
-                payload = load_folder_session(root, parent)
-                events = translate_opencode_session_to_atif_events(payload)
-            except FileNotFoundError:
-                events = []
-            self._children[cache] = child_action_ids(events)
-        return self._children[cache]
 
     def _locate(self, ref: SessionRef) -> tuple[str, _Schema]:
         for candidate in (ref, None):
@@ -538,11 +502,12 @@ class OpenCodeStoreSession:
                 return key, _SCHEMAS[schema]
         raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
 
-    def _child_actions(self, db: _Database, schema: _Schema, parent: str) -> dict[str, str]:
-        cache = (str(db.path), parent)
+    def _cached_child_actions(
+        self, cache: tuple[str, str], load_parent: Callable[[], OpenCodeSessionPayload]
+    ) -> dict[str, str]:
         if cache not in self._children:
             try:
-                events = translate_opencode_session_to_atif_events(db.load(parent, schema))
+                events = translate_opencode_session_to_atif_events(load_parent())
             except FileNotFoundError:
                 events = []
             self._children[cache] = child_action_ids(events)

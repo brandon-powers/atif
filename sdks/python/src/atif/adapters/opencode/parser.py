@@ -93,6 +93,28 @@ def _export_payload(item: Mapping[str, Any]) -> OpenCodeSessionPayload:
     return OpenCodeSessionPayload("v1" if is_v1 else "v2", info, messages)
 
 
+def _record_kind(item: Mapping[str, Any]) -> str:
+    if is_opencode_export(item):
+        return "export"
+    if is_run_json(item):
+        return "run"
+    if is_future_run_json(item):
+        return "future"
+    return "foreign"
+
+
+def _note_kind(kind: str, saw_opencode: bool, saw_foreign: bool) -> tuple[bool, bool]:
+    if kind == "future":
+        return saw_opencode, saw_foreign
+    if kind == "foreign":
+        saw_foreign = True
+    else:
+        saw_opencode = True
+    if saw_foreign and saw_opencode:
+        raise UnsupportedFormatError(_FOREIGN_JSONL)
+    return saw_opencode, saw_foreign
+
+
 def parse_opencode_stream(
     raw: str | bytes | bytearray | Mapping[str, Any] | Sequence[Any],
 ) -> list[OpenCodeSessionPayload]:
@@ -113,32 +135,27 @@ def parse_opencode_stream(
     for item in items:
         if not isinstance(item, Mapping):
             raise UnsupportedFormatError(_CORRUPT_JSONL)
-        if is_opencode_export(item):
-            saw_opencode = True
-            exports.append(_export_payload(item))
-        elif is_run_json(item):
-            saw_opencode = True
-            runs.setdefault(item["sessionID"].strip(), []).append(dict(item))
-        elif is_future_run_json(item):
+        kind = _record_kind(item)
+        if kind == "future":
             continue
-        else:
+        if kind == "foreign":
             saw_foreign = True
+            continue
+        saw_opencode = True
+        if kind == "export":
+            exports.append(_export_payload(item))
+        else:
+            runs.setdefault(item["sessionID"].strip(), []).append(dict(item))
     if saw_foreign and saw_opencode:
         raise UnsupportedFormatError(_FOREIGN_JSONL)
     if not saw_opencode:
         return []
-    return exports + [
-        OpenCodeSessionPayload("run-json", {"id": sid}, events=evs) for sid, evs in runs.items()
-    ]
-
-
-def _parse_json_line(raw_line: bytes) -> dict[str, Any] | None:
-    return _json_object_line(raw_line.decode("utf-8", errors="replace"))
+    return exports + list(_run_payloads(runs))
 
 
 def _iter_json_lines(stream: Any) -> Iterator[dict[str, Any]]:
     for line in stream:
-        if (obj := _parse_json_line(line)) is not None:
+        if (obj := _json_object_line(line.decode("utf-8", errors="replace"))) is not None:
             yield obj
 
 
@@ -164,7 +181,7 @@ def iter_opencode_stream_payloads(stream: Any) -> Any:
     if first_line.startswith(SQLITE_MAGIC):
         raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
 
-    first_text = first_line.decode("utf-8", errors="replace").strip().lstrip("\ufeff").strip()
+    first_text = decode_opencode_text(first_line)
     if not first_text.startswith("{"):
         return first_line + stream.read()
     first_obj = load_json(first_text)
@@ -177,18 +194,12 @@ def iter_opencode_stream_payloads(stream: Any) -> Any:
         saw_opencode = False
         saw_foreign = False
         for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
-            if is_opencode_export(obj):
-                saw_opencode = True
+            kind = _record_kind(obj)
+            saw_opencode, saw_foreign = _note_kind(kind, saw_opencode, saw_foreign)
+            if kind == "export":
                 pending_exports.append(_export_payload(obj))
-            elif is_run_json(obj):
-                saw_opencode = True
+            elif kind == "run":
                 grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
-            elif is_future_run_json(obj):
-                continue
-            else:
-                saw_foreign = True
-            if saw_foreign and saw_opencode:
-                raise UnsupportedFormatError(_FOREIGN_JSONL)
             yield from pending_exports
             pending_exports.clear()
         yield from _run_payloads(grouped)

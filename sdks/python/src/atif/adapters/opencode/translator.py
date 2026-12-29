@@ -30,6 +30,7 @@ from .builder import AGENT_NAME, NO_MODEL, OPENCODE_EXT_NAMESPACE, Builder, Turn
 from .norm import (
     append_text,
     as_mapping,
+    as_maps,
     as_seq,
     as_str,
     duration_ms,
@@ -45,15 +46,9 @@ from .norm import (
 )
 from .parser import OpenCodeSessionPayload, parse_opencode_stream
 
-_V2_STEP_TYPES = frozenset(
-    {"user", "assistant", "synthetic", "system", "skill", "shell", "compaction"}
-)
+V2_STEP_TYPES = ("user", "assistant", "synthetic", "system", "skill", "shell", "compaction")
 _V1_USER_SHELL = "The following tool was executed by the user"
 _V1_TASK_RESULT = re.compile(r'^<task id="(ses[\w-]+)" state="(completed|error)">')
-
-
-def _maps(items: Any) -> list[Mapping[str, Any]]:
-    return [item for item in as_seq(items) if isinstance(item, Mapping)]
 
 
 def _text(val: Any) -> str:
@@ -103,7 +98,7 @@ def _v2_retries(attempt: Any) -> int:
 
 
 def _media(items: Any) -> list[dict[str, Any]]:
-    return [part for item in _maps(items) if (part := file_part(item))]
+    return [part for item in as_maps(items) if (part := file_part(item))]
 
 
 def _seed_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
@@ -176,7 +171,7 @@ def _v2_assistant(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
     model, role = model_tuple(msg.get("model")), as_str(msg.get("agent"))
     b.set_context(model=model, role=role)
     turn = Turn(b, ts)
-    content = _maps(msg.get("content"))
+    content = as_maps(msg.get("content"))
     for part in content:
         turn.add(part)
     time = as_mapping(msg.get("time"))
@@ -227,8 +222,6 @@ def _v2_compaction(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
         recent=_text(msg.get("recent")),
         provider_window=as_mapping(msg.get("native")).get("messages") or msg.get("providerContext"),
     )
-    if failed:
-        b.record_error(error or {"message": "Compaction failed"})
 
 
 def _v2_notice(b: Builder, kind: str, msg: Mapping[str, Any], ts: str) -> None:
@@ -310,7 +303,7 @@ def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
         elif kind == "idle":
             idle_seen, last_activity = True, ""
             _settle(b, msg.get("outcome"), normalize_error_info(msg.get("error")))
-        elif kind in _V2_STEP_TYPES:
+        elif kind in V2_STEP_TYPES:
             b.begin_message(as_str(msg.get("id")), ts)
             if kind in ("user", "assistant", "compaction"):
                 last_activity = later_time(last_activity, ts)
@@ -320,7 +313,7 @@ def _translate_v2(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
                 append_text(content, _text(msg.get("text")))
                 content += _media(msg.get("files"))
                 b.step("oc-user", ts, "user", content or [{"type": "text", "text": ""}])
-                for skill in _maps(msg.get("skills")):
+                for skill in as_maps(msg.get("skills")):
                     if body := _text(skill.get("text")):
                         b.system_text(
                             "oc-skill",
@@ -417,7 +410,7 @@ def _v1_user(b: Builder, parts: Sequence[Mapping[str, Any]], ts: str) -> None:
 
 
 def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
-    rows = [(as_mapping(m.get("info")), _maps(m.get("parts"))) for m in messages]
+    rows = [(as_mapping(m.get("info")), as_maps(m.get("parts"))) for m in messages]
     parents = {as_str(info.get("id")): parts for info, parts in rows if info.get("role") == "user"}
     first = next((info for info, _ in rows if _v1_model(info)[0]), {})
     first_cwd = next(
@@ -472,8 +465,6 @@ def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
                 error=error,
                 failed=failed,
             )
-            if failed:
-                b.record_error(error or {"message": "Compaction failed"})
             continue
 
         b.set_context(cwd=as_str(as_mapping(info.get("path")).get("cwd")))
@@ -768,20 +759,6 @@ def _link_parent_action(
     return events
 
 
-def translate_opencode_payloads(
-    payloads: Sequence[OpenCodeSessionPayload],
-    *,
-    session_id: str = "",
-    trajectory_id: str = "",
-) -> list[dict[str, Any]]:
-    """Translate parsed OpenCode sessions, linking child trajectories to parent actions."""
-    return list(
-        iter_translate_opencode_payloads(
-            payloads, session_id=session_id, trajectory_id=trajectory_id
-        )
-    )
-
-
 def iter_translate_opencode_payloads(
     payloads: Iterable[OpenCodeSessionPayload],
     *,
@@ -869,17 +846,19 @@ def translate_opencode_to_atif_events(
     trajectory_id: str = "",
 ) -> list[dict[str, Any]]:
     """Parse and translate an OpenCode export JSON, export JSONL, or run JSONL into ATIF events."""
-    return translate_opencode_payloads(
-        parse_opencode_stream(raw), session_id=session_id, trajectory_id=trajectory_id
+    return list(
+        iter_translate_opencode_payloads(
+            parse_opencode_stream(raw), session_id=session_id, trajectory_id=trajectory_id
+        )
     )
 
 
 __all__ = [
     "AGENT_NAME",
     "OPENCODE_EXT_NAMESPACE",
+    "V2_STEP_TYPES",
     "child_action_ids",
     "iter_translate_opencode_payloads",
-    "translate_opencode_payloads",
     "translate_opencode_session_to_atif_events",
     "translate_opencode_to_atif_events",
 ]

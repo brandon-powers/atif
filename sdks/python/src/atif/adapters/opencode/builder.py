@@ -461,6 +461,8 @@ class Builder:
             if provider_window:
                 comp["extensions"] = self.extension(provider_window=provider_window)
         self.step("oc-compact", ts, "system", content, **extra)
+        if failed:
+            self.record_error(extra["error"])
 
     def finalize(self) -> list[dict[str, Any]]:
         if len(self.events) <= 1:
