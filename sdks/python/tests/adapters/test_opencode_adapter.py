@@ -526,6 +526,49 @@ def test_v1_compaction_outcomes_and_retry_part(tmp_path: Path) -> None:
     assert traj["status"] == "running" and "compaction" not in steps[-1]
 
 
+@pytest.mark.parametrize("name", ["v1_tools", "v2_tools"])
+def test_captured_glob_fetch_and_skill(name: str, tmp_path: Path) -> None:
+    _, steps = convert(name, tmp_path)
+    kinds = {a["name"]: (a.get("canonical") or {}).get("type") for a in actions(steps)}
+    assert kinds["glob"] == "file_list"
+    assert kinds["webfetch"] == "web_fetch"
+    assert kinds["skill"] == "skill_activate"
+    if name == "v1_tools":
+        assert "todowrite" in kinds
+
+
+@pytest.mark.parametrize("name", ["v1_agent_switch", "v2_agent_switch"])
+def test_captured_agent_switch(name: str, tmp_path: Path) -> None:
+    traj, steps = convert(name, tmp_path)
+    assert traj["agent"]["role"] == "build"
+    agent_steps = [s for s in steps if s["source"] == "agent"]
+    assert agent_steps[0].get("extensions", {}).get("ai.opencode", {}).get("agent") in (
+        None,
+        "plan",
+    )
+    assert agent_steps[-1]["extensions"]["ai.opencode"]["agent"] == "build"
+
+
+def test_captured_location_switch(tmp_path: Path) -> None:
+    traj, steps = convert("v2_location", tmp_path)
+    assert traj["environments"][0]["cwd"] == "/tmp/cap/proj-moved"
+    assert any(s["source"] == "system" and "environment" in texts(s).lower() for s in steps)
+
+
+def test_captured_mcp_call_is_preserved(tmp_path: Path) -> None:
+    _, steps = convert("v1_mcp", tmp_path)
+    (action,) = [a for a in actions(steps) if a["name"] == "demo_echo"]
+    assert action["arguments"] == {"text": "hello-mcp"}
+    assert "echo:hello-mcp" in json.dumps(action.get("output"))
+
+
+def test_captured_question_is_cancelled(tmp_path: Path) -> None:
+    _, steps = convert("v2_question", tmp_path)
+    (action,) = [a for a in actions(steps) if a["name"] == "question"]
+    assert action["canonical"]["type"] == "elicitation"
+    assert "cannot ask the user questions" in action["error"]["message"]
+
+
 def test_run_json_background_wait_and_late_error(tmp_path: Path) -> None:
     events = load_run("v2_model_switch_run")
     tail = {"timestamp": events[-1]["timestamp"] + 1, "sessionID": events[0]["sessionID"]}

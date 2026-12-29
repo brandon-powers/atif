@@ -17,6 +17,8 @@
 
 Fixtures under ``fixtures/opencode`` were captured from OpenCode 1.2.0, 1.19.6, 2.0.0 and 2.6.7
 running against a scripted model. The ``.sql`` files hold the session tables of those databases.
+Later captures add agent switches, a directory move, glob, fetch, skill, todo, a question, and
+a V1 MCP call.
 """
 
 from __future__ import annotations

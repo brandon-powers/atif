@@ -46,6 +46,13 @@ def test_captures_are_detected_and_parsed(path: Any) -> None:
     assert payload.messages or payload.events
 
 
+@pytest.mark.parametrize("path", ALL_FIXTURES, ids=lambda p: p.stem)
+def test_captures_convert_to_valid_atif(path: Any, tmp_path: Path) -> None:
+    traj, steps = convert(path.read_bytes(), tmp_path)
+    assert traj["id"]
+    assert steps
+
+
 def test_pretty_and_batched_exports() -> None:
     v2, v1 = load_export("minimal"), load_export("v1_export")
     pretty = json.dumps(v2, indent=2)
