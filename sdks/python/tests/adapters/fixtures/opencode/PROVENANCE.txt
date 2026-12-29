@@ -75,9 +75,9 @@ SQL inventory
 
 file                         matches                 named tests
 captures/v1_rich_db.sql      v1_export.jsonl         test_db_matches_export; share_url edit
-captures/v2_rich_db.sql      rich_session.jsonl      test_db_matches_export; split/inline content edit
+captures/v2_rich_db.sql      rich_session.jsonl      test_db_matches_export; split/inline content edit; test_v2_store_copies_session_version
 captures/v2_media_db.sql     v2_media.jsonl          media hydrate, locations, WAL, overwrite, fork edits; tests/test_no_pydantic.py
-captures/v2_migrated_db.sql  V1 leftovers after V2   test_migrated_v1_sessions_are_not_resurrected
+captures/v2_migrated_db.sql  V1 leftovers after V2   test_migrated_v1_sessions_are_not_resurrected; test_v2_store_copies_session_version
 
 Other capture notes
 - captures/v1_compaction.jsonl: Repeated 53 KB big.txt read dumps are trimmed; both compaction events are kept.
