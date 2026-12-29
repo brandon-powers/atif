@@ -33,7 +33,7 @@ Below 0.6.0 is the unsupported `project/<slug>/storage/session/{info,message,par
 | Session export JSON | no `export` command | V1 `{info, messages}` | V1 | V2 typed messages |
 | `run --format json` logs | no `--format json` | supported | supported | supported |
 | Stream convert of a raw `.db` | no | no | use `atif sync` | use `atif sync` |
-| `project/<slug>/storage/session/{info,message,part}` | unsupported | unsupported | unsupported | unsupported |
+| [`project/<slug>/storage/session/{info,message,part}`](https://github.com/anomalyco/opencode/blob/v0.5.29/packages/opencode/src/session/index.ts) | unsupported | unsupported | unsupported | unsupported |
 
 Checked-in captures: OpenCode 1.2.0, 1.19.6, 2.0.0, and 2.6.7 ([`PROVENANCE.txt`](../../../../tests/adapters/fixtures/opencode/PROVENANCE.txt)). V1 exports and V1 store rows copy CLI version onto `agent.version`. V2 exports omit `info.version`; pass `--agent-version` to fill it. V2 store rows copy `session_v2.version`. Run logs carry no CLI version.
 
