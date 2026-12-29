@@ -384,7 +384,8 @@ def _session_info(row: dict[str, Any], is_v2: bool) -> dict[str, Any]:
         "agent": "agent",
     }
     if is_v2:
-        fields |= {"path": "subpath", "idle_outcome": "outcome"}
+        # V2 exports omit version. The session_v2 row still stores the CLI version.
+        fields |= {"path": "subpath", "idle_outcome": "outcome", "version": "version"}
     else:
         fields |= {"slug": "slug", "version": "version", "directory": "directory", "path": "path"}
     info: dict[str, Any] = {key: str(row[col]) for col, key in fields.items() if row.get(col)}

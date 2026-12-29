@@ -129,6 +129,19 @@ def test_split_and_inline_content_are_merged(tmp_path: Path) -> None:
     )
 
 
+def test_v2_store_copies_session_version(tmp_path: Path) -> None:
+    db = make_db(tmp_path / "opencode.db", "v2_rich_db")
+    sessions = _load(db, tmp_path)
+    assert sessions
+    assert all(traj["agent"]["version"] == "2.6.7" for traj, _ in sessions.values())
+    export, _ = convert("rich_session", tmp_path)
+    assert "version" not in export["agent"]
+
+    migrated = make_db(tmp_path / "migrated.db", "v2_migrated_db")
+    traj, _ = _load(migrated, tmp_path)[KEPT]
+    assert traj["agent"]["version"] == "1.19.6"
+
+
 def test_migrated_v1_sessions_are_not_resurrected(tmp_path: Path) -> None:
     db = make_db(tmp_path / "opencode.db", "v2_migrated_db")
     assert [r.session_id for r in adapters.discover_sessions("opencode", location=db)] == [KEPT]
