@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Metrics, stop-reason, error/approval, media-part, and metadata normalization for OpenCode."""
 
 from __future__ import annotations
@@ -161,10 +160,14 @@ def extract_opencode_metrics(
             nn_opt_int(tokens.get("reasoning")),
         )
         cr = nn_opt_int(
-            cache.get("read") if isinstance(cache, Mapping) else tokens.get("cache_read")
+            cache.get("read")
+            if isinstance(cache, Mapping) and cache.get("read") is not None
+            else tokens.get("cache_read")
         )
         cw = nn_opt_int(
-            cache.get("write") if isinstance(cache, Mapping) else tokens.get("cache_write")
+            cache.get("write")
+            if isinstance(cache, Mapping) and cache.get("write") is not None
+            else tokens.get("cache_write")
         )
         raw_total = safe_optional_int(tokens.get("total"))
         if any(v is not None for v in (inp, out, reas, cr, cw)):
@@ -262,8 +265,7 @@ def classify_tool_error(
         return True, error_info, None
 
     is_policy = any(p in msg_low for p in _POLICY_DENIAL_PHRASES) or (
-        msg_low.startswith("permission denied:")
-        and not any(e in msg_low for e in ("eacces", "eperm"))
+        code == "permission.rejected" and msg_low.startswith("permission denied:")
     )
     allow_phrases = (
         not code

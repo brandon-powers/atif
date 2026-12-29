@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Shared ATIF-E event builder and timestamp/duration helpers for OpenCode translation."""
 
 from __future__ import annotations
@@ -50,6 +49,16 @@ from .turn_state import _TurnAccumulator
 
 AGENT_NAME = "opencode"
 OPENCODE_EXT_NAMESPACE = "ai.opencode"
+
+
+def _scrub_nonfinite(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {k: _scrub_nonfinite(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_scrub_nonfinite(v) for v in val]
+    return val
 
 
 def clamp_end_time(start_time: str, end_time: str) -> str:
@@ -169,13 +178,14 @@ class _OpenCodeEventBuilder:
     ) -> dict[str, Any]:
         eff_ts = ts or self.max_ts
         ev_id = event_id or self.next_event_id(prefix)
+        clean_payload = {k: _scrub_nonfinite(v) for k, v in payload.items()}
         rec = make_atif_event(
             session_id=self.session_id,
             trajectory_id=self.trajectory_id,
             event_id=ev_id,
             timestamp=eff_ts,
             response_id=response_id,
-            **payload,
+            **clean_payload,
         )
         self.events.append(rec)
         if not eff_ts:

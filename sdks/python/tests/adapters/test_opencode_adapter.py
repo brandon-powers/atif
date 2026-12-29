@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """End-to-end stream and translator tests for OpenCode (V1, V2, and ``run --format json``)."""
 
 from __future__ import annotations
@@ -581,8 +580,9 @@ def test_v2_empty_assistant_preserves_idle_outcome() -> None:
 
 
 @pytest.mark.parametrize("with_text", [True, False])
-def test_run_json_error_before_step_finish(tmp_path: Path, with_text: bool) -> None:
-    """run-json error followed by step_finish(reason='error') retains failed status + error."""
+@pytest.mark.parametrize("reason", ["error", "stop"])
+def test_run_json_error_before_step_finish(tmp_path: Path, with_text: bool, reason: str) -> None:
+    """run-json error followed by step_finish keeps 1 step and retains failed status + error."""
     t, sid = _T0, "ses_rj_err"
     evs = [_rje("step_start", sid, t, "m1")]
     if with_text:
@@ -591,12 +591,48 @@ def test_run_json_error_before_step_finish(tmp_path: Path, with_text: bool) -> N
         "error", sid, t + 200, "m1", error={"name": "APIError", "data": {"message": "boom"}}
     )
     fin_ev = _rje(
-        "step_finish", sid, t + 300, "m1", {"reason": "error", "tokens": {"input": 1, "output": 1}}
+        "step_finish",
+        sid,
+        t + 300,
+        "m1",
+        {"reason": reason, "tokens": {"input": 100, "output": 20}},
     )
     doc = _load(_rj_stream(*evs, err_ev, fin_ev))
-    _assert_valid_doc(tmp_path, doc, f"rj_err_{int(with_text)}")
+    _assert_valid_doc(tmp_path, doc, f"rj_err_{int(with_text)}_{reason}")
+    assert len(doc.trajectories[0].steps) == 1
     traj = doc.trajectories[0].trajectory
     assert traj.status == "failed" and traj.error is not None and traj.error.code == "APIError"
+
+
+def test_run_json_abort_pending_shell_and_nan_stream(tmp_path: Path) -> None:
+    """Covers standalone abort stop_reason, unknown shell status, and NaN-safe import_stream."""
+    import io
+
+    t = _T0
+    ab_doc = _load(
+        _rj_stream(_rje("error", "ses_ab", t, error=_err("MessageAbortedError", "stop")))
+    )
+    assert ab_doc.trajectories[0].trajectory.status == "cancelled"
+    assert ab_doc.trajectories[0].steps[0].stop_reason == "cancelled"
+
+    pend_msg = _msg("m1", "shell", t, command="echo wait", status="pending")
+    pend_doc = _load(_v2("ses_pend", [pend_msg], projectID="p1"))
+    assert pend_doc.trajectories[0].steps[0].actions[0].end_time is None
+
+    nan_raw = (
+        '{"info":{"id":"ses_nan","projectID":"p1","time":{"created":'
+        + str(t)
+        + '}},"messages":[{"id":"a1","type":"assistant","model":{"id":"m","providerID":"p"},'
+        '"content":[{"type":"tool","id":"c1","name":"bash","state":{"status":"completed",'
+        '"input":{"command":"echo","x":NaN}}}],"time":{"created":' + str(t) + "}}]}"
+    ).encode()
+    dest = io.BytesIO()
+    res = adapters.convert_stream(
+        io.BytesIO(nan_raw), dest, from_format="opencode", to_format="atif-e@2.0"
+    )
+    assert res.records_written >= 1 and b"null" in dest.getvalue()
+    assert b"NaN" not in dest.getvalue()
+    _assert_valid_doc(tmp_path, _load(nan_raw), "nan_safe")
 
 
 def test_seeded_fuzz_determinism_and_invariants(tmp_path: Path) -> None:

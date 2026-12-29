@@ -120,7 +120,7 @@ def _open_ro_conn(uri: str) -> sqlite3.Connection:
         conn.execute("PRAGMA query_only = ON")
         conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
         return conn
-    except sqlite3.Error:
+    except BaseException:
         with suppress(sqlite3.Error):
             conn.close()
         raise
@@ -133,6 +133,7 @@ def _connect_readonly(db_path: Path) -> sqlite3.Connection:
     except sqlite3.OperationalError as exc:
         if not _is_readonly_fs_error(exc):
             raise
+        conn = _open_ro_conn(_sqlite_ro_uri(db_path, immutable=True))
         wal_path = db_path.with_name(f"{db_path.name}-wal")
         wal_size = 0
         with suppress(OSError):
@@ -144,7 +145,7 @@ def _connect_readonly(db_path: Path) -> sqlite3.Connection:
                 RuntimeWarning,
                 stacklevel=2,
             )
-        return _open_ro_conn(_sqlite_ro_uri(db_path, immutable=True))
+        return conn
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -438,8 +439,11 @@ class OpenCodeStoreSession:
                 info[key] = str(row[col])
         if is_v2 and "fork_session_id" in rk and row["fork_session_id"]:
             fork_obj: dict[str, Any] = {"sessionID": str(row["fork_session_id"])}
-            if "fork_boundary" in rk and (fb := _parse_json_dict(row["fork_boundary"])):
-                fork_obj["boundary"] = fb
+            if "fork_boundary" in rk and (raw_fb := row["fork_boundary"]):
+                if fb := _parse_json_dict(raw_fb):
+                    fork_obj["boundary"] = fb
+                elif isinstance(raw_fb, str) and raw_fb.strip():
+                    fork_obj["boundary"] = raw_fb.strip()
             info["fork"] = fork_obj
         if is_v2 and "directory" in rk and row["directory"]:
             loc: dict[str, Any] = {"directory": str(row["directory"])}
@@ -495,10 +499,14 @@ class OpenCodeStoreSession:
                         pdict.setdefault("sessionID", session_id)
                     parts_by_msg.setdefault(str(prow["message_id"]), []).append(pdict)
 
-            order_col = "seq" if (is_v2 and "seq" in msg_cols) else "time_created"
+            order_clause = (
+                "(seq IS NULL) ASC, seq ASC, time_created ASC, id ASC"
+                if (is_v2 and "seq" in msg_cols)
+                else "time_created ASC, id ASC"
+            )
             msg_sql = (
                 f"SELECT id, type, time_created, data FROM session_message "
-                f"WHERE session_id = ? ORDER BY {order_col} ASC, id ASC"
+                f"WHERE session_id = ? ORDER BY {order_clause}"
                 if is_v2
                 else "SELECT id, time_created, data FROM message "
                 "WHERE session_id = ? ORDER BY time_created ASC, id ASC"
@@ -527,7 +535,7 @@ class OpenCodeStoreSession:
                             else []
                         )
                         split = parts_by_msg.get(mid, [])
-                        parsed["content"] = [*split, *inline_list] if split else inline_list
+                        parsed["content"] = split or inline_list
                     messages.append(parsed)
                 else:
                     parsed.setdefault("id", mid)

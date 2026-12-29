@@ -776,7 +776,7 @@ def test_mixed_writer_validation_and_lazy_no_import_when_pydantic_installed(tmp_
     assert proc.returncode == 0, proc.stderr
 
 
-def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
+def test_adapters_zero_dep_and_convert_requires_pydantic(tmp_path: Path) -> None:
     """``atif.adapters`` emits ATIF-E events without importing ``pydantic``."""
     import atif.adapters
 
@@ -848,6 +848,29 @@ def test_adapters_zero_dep_and_convert_requires_pydantic() -> None:
         "assert 'pydantic_core' not in sys.modules\n"
     )
     assert proc.returncode == 0, proc.stderr
+
+    oc_db = tmp_path / "opencode.db"
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(oc_db)) as conn:
+        conn.executescript(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_created INTEGER);"
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, "
+            "type TEXT, time_created INTEGER, data TEXT);"
+            "INSERT INTO session_v2 VALUES ('ses_np', 1730282400000);"
+            "INSERT INTO session_message VALUES ('m1', 'ses_np', 'user', 1730282400000, "
+            '\'{"text":"hi"}\');'
+        )
+        conn.commit()
+    with atif.adapters.open_store("opencode", location=oc_db) as store:
+        refs = store.discover()
+        assert [r.session_id for r in refs] == ["ses_np"]
+        assert any("step" in r.get("event", {}) for r in store.iter_events(refs[0]))
+        if not HAS_PYDANTIC:
+            with pytest.raises(MissingExtraError) as store_exc:
+                store.load(refs[0])
+            _assert_missing_pydantic(store_exc.value)
 
     if not HAS_PYDANTIC:
         with pytest.raises(MissingExtraError) as exc_info:

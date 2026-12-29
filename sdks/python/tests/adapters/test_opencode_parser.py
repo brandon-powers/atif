@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Tests for OpenCode format detection, collisions, timestamps, and streaming parser."""
 
 from __future__ import annotations
@@ -136,6 +135,13 @@ _LOOKS_LIKE_CASES: list[tuple[bytes | str, bool]] = [
     (_dumps(_rje("step_start", "   ", _T0, "m1")), False),
     (_dumps(_rje("step_start", "ses_r", True, "m1")), False),
     (_dumps(_rje("step_start", "ses_r", None, "m1")), False),
+    (_dumps([_exp("ses_arr1", []), _exp("ses_arr2", [])]), True),
+    (b"[]", False),
+    (
+        '{"info":{"id":"ses_nan","projectID":"p1","time":{"created":1761818400000}},'
+        '"messages":[],"extra":NaN}',
+        False,
+    ),
 ]
 
 

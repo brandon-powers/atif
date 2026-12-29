@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Tests for the OpenCode read-only SQLite session store and CLI integration."""
 
 from __future__ import annotations
@@ -307,7 +306,7 @@ def test_store_safety_wal_dedup_and_env(tmp_path: Path, monkeypatch: pytest.Monk
     resolve = oc_store.resolve_opencode_db_paths
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("OPENCODE_DB", "custom.db")
-    assert resolve(None, ("~/.local/share/opencode",)) == [rel_db.resolve()]
+    assert resolve(None, ("~/.local/share/opencode",)) == [rel_db]
     monkeypatch.setenv("OPENCODE_DB", "does-not-exist.db")
     assert resolve(None, ("~/.local/share/opencode",)) == []
     monkeypatch.delenv("OPENCODE_DB", raising=False)
@@ -316,7 +315,7 @@ def test_store_safety_wal_dedup_and_env(tmp_path: Path, monkeypatch: pytest.Monk
     fallback_default.mkdir()
     def_db = fallback_default / "opencode.db"
     def_db.write_bytes(b"")
-    assert resolve(None, (str(fallback_default),)) == [def_db.resolve()]
+    assert resolve(None, (str(fallback_default),)) == [def_db]
 
 
 def test_sqlite_errors_and_global_vcs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -327,7 +326,7 @@ def test_sqlite_errors_and_global_vcs(tmp_path: Path, capsys: pytest.CaptureFixt
     with pytest.raises(UnsupportedFormatError, match="--session"):
         list(adapters.iter_events(db_path, from_format="opencode"))
 
-    # 3. Explicit corrupt single DB surfaces a SQLite read error instead of "No matching".
+    # 2. Explicit corrupt single DB surfaces a SQLite read error instead of "No matching".
     corrupt_db = tmp_path / "corrupt.db"
     corrupt_db.write_bytes(b"not a real sqlite database file")
     with pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"):
@@ -340,7 +339,7 @@ def test_sqlite_errors_and_global_vcs(tmp_path: Path, capsys: pytest.CaptureFixt
     )
     assert "Failed to read OpenCode SQLite database" in err
 
-    # 4. Global/non-git project row (worktree='/', vcs=NULL) omits bogus vcs.root_dir='/'.
+    # 3. Global/non-git project row (worktree='/', vcs=NULL) omits bogus vcs.root_dir='/'.
     global_db = tmp_path / "global.db"
     with closing(sqlite3.connect(global_db)) as conn:
         _create_v1_tables(conn)
@@ -375,6 +374,19 @@ def test_store_rofs_fallback_and_error_wrapping(
     ):
         pass
     assert len(seen_uris) == 2 and "immutable=1" in seen_uris[1]
+
+    # Failed immutable=1 fallback must NOT emit a misleading RuntimeWarning.
+    with (
+        patch(
+            "atif.adapters.opencode.store._open_ro_conn",
+            side_effect=sqlite3.OperationalError("unable to open database file"),
+        ),
+        warnings.catch_warnings(record=True) as caught,
+        pytest.raises(sqlite3.OperationalError),
+    ):
+        warnings.simplefilter("always")
+        oc_store._connect_readonly(rofs_db)
+    assert not caught
 
     # 2. OPENCODE_DB=":memory:" returns []; unknown/unscoped session raises FileNotFoundError.
     monkeypatch.setenv("OPENCODE_DB", ":memory:")
@@ -437,6 +449,33 @@ def test_store_rofs_fallback_and_error_wrapping(
     assert nt_step.content[0].text == "from data.type"
     assert nt_step.start_time == "2024-10-30T10:00:01Z"
 
+    # NULL seq sorts after numbered seqs; plain-string fork_boundary preserved;
+    # split session_part wins over inline content; NaN values are scrubbed.
+    edge_db = tmp_path / "edge_v2.db"
+    _sql(
+        edge_db,
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, fork_session_id TEXT, "
+        "fork_boundary TEXT, time_created INTEGER);"
+        "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, "
+        "type TEXT, time_created INTEGER, data TEXT);"
+        "CREATE TABLE session_part (session_id TEXT, message_id TEXT, ordinal INTEGER, "
+        "data TEXT);"
+        "INSERT INTO session_v2 VALUES ('ses_ed', 'ses_parent', 'msg_cut', 1730282400000);"
+        "INSERT INTO session_message VALUES "
+        "('m1', 'ses_ed', 1, 'user', 1730282401000, '{\"text\":\"FIRST\"}'),"
+        "('m2', 'ses_ed', 2, 'assistant', 1730282402000, "
+        '\'{"model":{"id":"m","providerID":"p"},"content":[{"type":"text","text":"INLINE"}],'
+        '"cost":NaN}\'),'
+        "('m3', 'ses_ed', NULL, 'user', 1730282403000, '{\"text\":\"THIRD\"}');"
+        "INSERT INTO session_part VALUES "
+        '(\'ses_ed\', \'m2\', 0, \'{"type":"text","text":"SPLIT"}\');',
+    )
+    with adapters.open_store("opencode", location=edge_db) as store:
+        ed_traj = store.load("ses_ed").trajectories[0]
+    assert [s.content[0].text for s in ed_traj.steps] == ["FIRST", "SPLIT", "THIRD"]
+    assert ed_traj.trajectory.extensions is not None
+    assert ed_traj.trajectory.extensions["ai.opencode"]["fork_boundary"] == "msg_cut"
+
     # 4. Corrupt table B-tree page (intact sqlite_master) raises ValueError on explicit single DB,
     #    and is isolated alongside corrupt/missing-id DBs in multi-DB directory discovery.
     btree_db = tmp_path / "corrupt_btree.db"
@@ -479,10 +518,12 @@ def test_store_rofs_fallback_and_error_wrapping(
     assert oc_store._epoch_ms_to_sec(float("inf")) is None
 
     # 6. Corrupt DB read during iter_events wraps sqlite3.Error as ValueError.
-    target_ref = _discover_map(rofs_db)["ses_root_v2"]
-    rofs_db.write_bytes(b"corrupted after discover")
+    corrupt_after_db = tmp_path / "corrupt_after.db"
+    _create_v2_db(corrupt_after_db, with_part_table=True)
+    target_ref = _discover_map(corrupt_after_db)["ses_root_v2"]
+    corrupt_after_db.write_bytes(b"corrupted after discover")
     with (
-        adapters.open_store("opencode", location=rofs_db) as store,
+        adapters.open_store("opencode", location=corrupt_after_db) as store,
         pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"),
     ):
         list(store.iter_events(target_ref))

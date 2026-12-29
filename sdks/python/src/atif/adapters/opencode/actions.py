@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Canonical tool-action, diff-counting, batch, and file-write normalization for OpenCode."""
 
 from __future__ import annotations
@@ -252,10 +251,6 @@ def _enrich_file_write(
                 nn_opt_int(matched.get("additions")),
                 nn_opt_int(matched.get("deletions")),
             )
-        elif entries:
-            adds = [v for e in entries if (v := nn_opt_int(e.get("additions"))) is not None]
-            dels = [v for e in entries if (v := nn_opt_int(e.get("deletions"))) is not None]
-            files_add, files_del = (sum(adds) if adds else None), (sum(dels) if dels else None)
 
     if isinstance(fw.get("diff"), str) and fw["diff"]:
         added, deleted = count_diff_lines(fw["diff"])

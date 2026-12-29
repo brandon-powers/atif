@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -213,6 +214,10 @@ def _looks_like_truncated_export_prefix(text: str) -> bool:
     return False
 
 
+def _reject_nonfinite_const(constant: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {constant}")
+
+
 def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = None) -> bool:
     """Return ``True`` if ``raw`` matches an OpenCode export JSON or ``run --format json`` log."""
     del filename
@@ -220,11 +225,18 @@ def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = 
     if not text:
         return False
 
-    if text.startswith("{") and text.endswith("}"):
+    if (text.startswith("{") and text.endswith("}")) or (
+        text.startswith("[") and text.endswith("]")
+    ):
         try:
-            whole = json.loads(text)
+            whole = json.loads(text, parse_constant=_reject_nonfinite_const)
             if isinstance(whole, Mapping):
                 return _looks_like_export_object(whole) or _looks_like_run_json_line(whole)
+            if isinstance(whole, list) and whole:
+                return all(
+                    isinstance(el, Mapping) and _looks_like_export_object(el) for el in whole
+                )
+            return False
         except json.JSONDecodeError:
             pass
         except (ValueError, RecursionError):
@@ -242,7 +254,7 @@ def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = 
             continue
         checked += 1
         try:
-            obj = json.loads(item)
+            obj = json.loads(item, parse_constant=_reject_nonfinite_const)
         except json.JSONDecodeError:
             if checked == 1:
                 return _looks_like_truncated_export_prefix(text)
@@ -382,7 +394,7 @@ def iter_opencode_stream_payloads(stream: Any, *, session_id_hint: str = "") -> 
 
     trailing_exports: list[dict[str, Any]] = []
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for obj in (first_obj, *_iter_json_lines(stream)):
+    for obj in itertools.chain((first_obj,), _iter_json_lines(stream)):
         if _looks_like_export_object(obj):
             trailing_exports.append(obj)
         elif _looks_like_run_json_line(obj):

@@ -555,7 +555,7 @@ def infer_canonical_type(canonical: dict[str, Any] | None) -> dict[str, Any] | N
     return canonical
 
 
-OPENCODE_V2_MESSAGE_TYPES = frozenset(
+_OPENCODE_V2_MESSAGE_TYPES = frozenset(
     {
         "user",
         "assistant",
@@ -604,7 +604,7 @@ def is_opencode_v2_message(msg: Any) -> bool:
     if not isinstance(msg, Mapping):
         return False
     mtype = msg.get("type")
-    if not isinstance(mtype, str) or mtype not in OPENCODE_V2_MESSAGE_TYPES:
+    if not isinstance(mtype, str) or mtype not in _OPENCODE_V2_MESSAGE_TYPES:
         return False
     msg_id = str(msg.get("id") or "")
     time_obj = msg.get("time")
@@ -645,7 +645,6 @@ def is_opencode_export_shape(obj: Mapping[str, Any]) -> bool:
 __all__ = [
     "CANONICAL_SEMANTIC_KEYS",
     "EPOCH_ISO",
-    "OPENCODE_V2_MESSAGE_TYPES",
     "UUID_FULL_RE",
     "classify_file_scope",
     "compute_unified_diff",

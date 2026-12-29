@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Unit tests for OpenCode canonical actions, diffs, metrics, approvals, and media parts."""
 
 from __future__ import annotations
@@ -261,8 +260,11 @@ def test_file_write_patch_and_batch_actions() -> None:
         {"file": "a.py", "additions": 2, "deletions": 1},
         {"file": "b.py", "additions": 3, "deletions": 4},
     ]
-    multi = _fw("patch", {"path": "/r/z.py"}, {"files": mfiles})
-    assert (multi["lines_added"], multi["lines_deleted"]) == (5, 5)
+    matched = _fw("patch", {"path": "/r/a.py"}, {"files": mfiles})
+    assert (matched["lines_added"], matched["lines_deleted"]) == (2, 1)
+    unmatched = _fw("multiedit", {"filePath": "/repo/other.py"}, {"files": mfiles})
+    assert "lines_added" not in unmatched and "lines_deleted" not in unmatched
+    assert normalize_opencode_action("patch", {}, metadata={"files": mfiles}) is None
 
     calls = [
         {"tool": "read", "parameters": {"filePath": "/repo/a.py"}},
@@ -342,12 +344,24 @@ def test_metrics_and_duration_normalization() -> None:
     assert m_zero is not None and m_zero["cost_usd"] == 0.0
     assert "input_tokens" not in m_zero and m_zero["output_tokens"] == 10
 
-    mix_t = {"input": 100, "output": 50, "cache": {"read": 30}, "reasoning": 20, "total": 180}
+    mix_t = {
+        "input": 100,
+        "output": 50,
+        "cache": {"read": 30},
+        "reasoning": 20,
+        "total": 180,
+    }
     mixed = extract_opencode_metrics(
         mix_t, duration_ms=float("inf"), time_to_first_token_ms=float("nan")
     )
     assert mixed is not None and (mixed["input_tokens"], mixed["output_tokens"]) == (130, 50)
     assert "duration_ms" not in mixed and "time_to_first_token_ms" not in mixed
+
+    flat_cache = extract_opencode_metrics(
+        {"input": 100, "output": 50, "cache": {}, "cache_read": 40}
+    )
+    assert flat_cache is not None and flat_cache["cache_read_tokens"] == 40
+    assert flat_cache["input_tokens"] == 140
 
     for start, end in (
         (0, 1761818400000),
@@ -378,10 +392,11 @@ _TOOL_ERROR_CASES = [
         "",
     ),
     (_te("permission.timeout", "timed out"), "timeout", "user", ""),
-    (_te("error", "Permission denied: runtime/output.ts"), "rejected", "policy", ""),
+    (_te("permission.rejected", "Permission denied: runtime/output.ts"), "rejected", "policy", ""),
     (_te("error", "Permission prompt timed out waiting for user"), "timeout", "user", ""),
     ("Timeout checking file permissions on /mnt/nfs", None, None, ""),
     ("open /etc/shadow: permission denied: EACCES", None, None, ""),
+    ({"message": "Permission denied: /etc/shadow"}, None, None, ""),
     ({"code": "ETIMEDOUT", "message": "permission timeout"}, None, None, ""),
 ]
 

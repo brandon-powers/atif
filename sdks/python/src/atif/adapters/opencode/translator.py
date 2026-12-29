@@ -103,8 +103,10 @@ def _translate_v2_shell(
     ):
         synth_state["status"] = "error"
         synth_state["error"] = {"type": shell_status, "message": f"Shell command {shell_status}"}
-    else:
+    elif shell_status in ("", "completed", "exited", "done", "ok", "succeeded"):
         synth_state["status"] = "completed"
+    else:
+        synth_state["status"] = shell_status
     decl, comp_patch, comp_ts = builder.prepare_tool_pair(
         raw_call_id=str(msg.get("shellID") or msg.get("id") or ""),
         tool_name="shell",
@@ -491,6 +493,8 @@ def _translate_run_json_events(
         else:
             acc.retry_count = 0
 
+    errored_turn = False
+    errored_msg_id: str | None = None
     for ev in raw_events:
         etype = str(ev.get("type") or "").lower()
         ts = builder.observe_ts(ev.get("timestamp"))
@@ -498,21 +502,32 @@ def _translate_run_json_events(
         msg_id = str(part.get("messageID") or ev.get("messageID") or "").strip()
 
         if etype == "step_start":
+            errored_turn, errored_msg_id = False, None
             _close_superseded_turn(ts)
             current_msg_id, turn_start_ts = msg_id or current_msg_id, ts
             builder.ensure_header(ts)
             continue
         if msg_id and current_msg_id and msg_id != current_msg_id:
+            errored_turn, errored_msg_id = False, None
             _close_superseded_turn(ts)
             current_msg_id, turn_start_ts = msg_id, ts
         turn_start_ts = turn_start_ts or ts
         current_msg_id = current_msg_id or msg_id or None
 
         if etype in ("text", "reasoning", "tool_use"):
+            errored_turn, errored_msg_id = False, None
             acc.add_part(builder, part, ts, ptype_override=etype)
         elif etype == "retry":
             acc.add_retry(ev.get("attempt"))
         elif etype == "step_finish":
+            if (
+                errored_turn
+                and not acc.has_content()
+                and (not msg_id or not errored_msg_id or msg_id == errored_msg_id)
+            ):
+                errored_turn, errored_msg_id, current_msg_id = False, None, None
+                continue
+            errored_turn, errored_msg_id = False, None
             _flush_turn(
                 finish_reason=part.get("reason"),
                 tokens=as_mapping(part.get("tokens")) or None,
@@ -524,9 +539,13 @@ def _translate_run_json_events(
             raw_err = ev.get("error")
             err_info = normalize_error_info(raw_err)
             if acc.has_content():
+                errored_turn = True
+                errored_msg_id = msg_id or current_msg_id or None
                 _flush_turn(end_ts=ts, err_info=err_info, raw_error=raw_err)
                 current_msg_id = None
             elif err_info is not None:
+                errored_turn = True
+                errored_msg_id = msg_id or current_msg_id or None
                 builder.ensure_header(ts)
                 builder.terminal_status = terminal_status_for_error(raw_err)
                 builder.terminal_error = err_info
@@ -537,13 +556,18 @@ def _translate_run_json_events(
                     if err_info.get("message")
                     else None
                 )
+                err_stop = (
+                    builder.terminal_status
+                    if builder.terminal_status in ("cancelled", "context_limit")
+                    else "errored"
+                )
                 builder.emit_instant_step(
                     "oc-error",
                     ts,
                     source="system",
                     content=err_content,
                     error=err_info,
-                    stop_reason="errored",
+                    stop_reason=err_stop,
                 )
 
     if acc.has_content():

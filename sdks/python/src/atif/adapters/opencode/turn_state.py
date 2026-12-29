@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Per-turn accumulator and small mapping/text-part helpers for OpenCode translation."""
 
 from __future__ import annotations
