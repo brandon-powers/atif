@@ -128,17 +128,28 @@ def _is_truncated_export(text: str) -> bool:
     )
 
 
+def _jsonl_objects(lines: Iterator[str] | Sequence[str]) -> list[dict[str, Any]]:
+    """Decode JSONL objects, rejecting a corrupt line after a valid record."""
+    out: list[dict[str, Any]] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        obj = load_json(line)
+        if isinstance(obj, dict):
+            out.append(obj)
+        elif out:
+            raise UnsupportedFormatError("OpenCode JSONL contains a corrupt record.")
+    return out
+
+
 def _items(text: str) -> list[dict[str, Any]]:
     whole = load_json(text)
     if isinstance(whole, dict):
         return [whole]
     if isinstance(whole, list):
         return [x for x in whole if isinstance(x, dict)]
-    out: list[dict[str, Any]] = []
-    for line in text.split("\n"):
-        if isinstance(obj := load_json(line.strip()), dict):
-            out.append(obj)
-    return out
+    return _jsonl_objects(text.split("\n"))
 
 
 def looks_like_opencode(raw: str | bytes | bytearray) -> bool:
@@ -208,15 +219,19 @@ def _parse_json_line(raw_line: bytes, *, strip_bom: bool = False) -> dict[str, A
     text = raw_line.decode("utf-8", errors="replace").strip()
     if strip_bom:
         text = text.lstrip("\ufeff").strip()
-    if not text.startswith("{"):
+    if not text:
         return None
+    if not text.startswith("{"):
+        raise UnsupportedFormatError("OpenCode JSONL contains a corrupt record.")
     parsed = load_json(text)
-    return parsed if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        raise UnsupportedFormatError("OpenCode JSONL contains a corrupt record.")
+    return parsed
 
 
 def _iter_json_lines(stream: Any) -> Iterator[dict[str, Any]]:
     for line in stream:
-        if line.strip() and (obj := _parse_json_line(line)) is not None:
+        if (obj := _parse_json_line(line)) is not None:
             yield obj
 
 
@@ -225,15 +240,12 @@ def _run_payloads(grouped: dict[str, list[dict[str, Any]]]) -> Iterator[OpenCode
         yield OpenCodeSessionPayload("run-json", {"id": sid}, events=grouped.pop(sid))
 
 
-def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
-    """Stream JSONL line by line, returning ``(multi_session, payloads_or_raw_bytes)``.
+def iter_opencode_stream_payloads(stream: Any) -> Any:
+    """Yield JSONL session payloads as lines arrive, or return raw bytes for a buffered parse.
 
     Export payloads are yielded as soon as their line arrives. Run-json events are grouped
     by session and yielded when the stream ends, because one run session is incomplete until
-    then. Returns ``(False, raw_bytes)`` when the first non-empty line is not one JSON object,
-    so the caller can fall back to buffered parsing of pretty-printed JSON or an array.
-    ``multi_session`` is false until the generator has been consumed; callers that need the
-    flag should count payloads while translating.
+    then. Pretty-printed JSON and arrays fall back to the buffered parser.
     """
     first_line = b""
     while chunk := stream.readline():
@@ -241,13 +253,16 @@ def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
             first_line = chunk
             break
     if not first_line:
-        return False, iter(())
+        return iter(())
     if first_line.startswith(SQLITE_MAGIC):
         raise UnsupportedFormatError(_SQLITE_STREAM_MSG)
 
-    first_obj = _parse_json_line(first_line, strip_bom=True)
-    if first_obj is None:
-        return False, first_line + stream.read()
+    first_text = first_line.decode("utf-8", errors="replace").strip().lstrip("\ufeff").strip()
+    if not first_text.startswith("{"):
+        return first_line + stream.read()
+    first_obj = load_json(first_text)
+    if not isinstance(first_obj, dict):
+        return first_line + stream.read()
 
     def _yield_payloads() -> Iterator[OpenCodeSessionPayload]:
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -258,7 +273,7 @@ def iter_opencode_stream_payloads(stream: Any) -> tuple[bool, Any]:
                 grouped.setdefault(obj["sessionID"].strip(), []).append(obj)
         yield from _run_payloads(grouped)
 
-    return False, _yield_payloads()
+    return _yield_payloads()
 
 
 __all__ = [

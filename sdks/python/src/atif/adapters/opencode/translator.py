@@ -371,14 +371,14 @@ def _attach_unattributed_cost(b: Builder) -> None:
         return
     ts = b.max_ts
     b.header(ts)
-    b._copied = False
+    b.mark_native()
     b.step(
-        "oc-title-cost",
+        "oc-session-cost",
         ts,
         "system",
-        [{"type": "text", "text": "Title generation"}],
+        [{"type": "text", "text": "Unattributed session cost"}],
         metrics={"cost_usd": residual, "cost_source": "reported"},
-        extensions=b.extension(message_type="title"),
+        extensions=b.extension(message_type="unattributed_cost"),
     )
 
 
@@ -522,6 +522,7 @@ def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
         role=as_str(b.info.get("agent")),
         cwd=as_str(b.info.get("directory")),
     )
+    _attach_unattributed_cost(b)
 
 
 def _is_v1_shell(parts: Sequence[Mapping[str, Any]]) -> bool:

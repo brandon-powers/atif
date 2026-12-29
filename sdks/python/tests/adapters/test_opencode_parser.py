@@ -204,46 +204,47 @@ def test_unicode_line_separator_does_not_change_other_adapters(
     assert list(adapters.iter_events_bytes(raw.encode(), from_format=agent))
 
 
-def _stream(blob: bytes) -> tuple[bool, Any]:
+def _stream(blob: bytes) -> Any:
     return iter_opencode_stream_payloads(io.BytesIO(blob))
 
 
 def test_stream_payloads_and_buffered_parity() -> None:
-    empty_multi, empty_payloads = _stream(b"\n  \n")
-    assert empty_multi is False and list(empty_payloads) == []
+    assert list(_stream(b"\n  \n")) == []
 
     with pytest.raises(UnsupportedFormatError):
         _stream(SQLITE_MAGIC + b"\x00" * 32)
 
     export = fixture("minimal").read_bytes()
-    _, payloads = _stream(export if export.endswith(b"\n") else export + b"\n")
-    parsed = list(payloads)
+    parsed = list(_stream(export if export.endswith(b"\n") else export + b"\n"))
     assert [p.info["id"] for p in parsed] == [load_export("minimal")["info"]["id"]]
 
     pretty = json.dumps(load_export("minimal"), indent=2).encode()
-    pretty_multi, pretty_raw = _stream(pretty)
-    assert pretty_multi is False and pretty_raw == pretty
+    assert _stream(pretty) == pretty
     assert list(adapters.iter_events_bytes(pretty, from_format="opencode")) == (
         translate_opencode_to_atif_events(pretty)
     )
 
     run = fixture("run_json").read_bytes()
-    _, run_payloads = _stream(run)
-    assert [p.schema_version for p in run_payloads] == ["run-json"]
+    assert [p.schema_version for p in _stream(run)] == ["run-json"]
     assert list(adapters.iter_events_bytes(run, from_format="opencode")) == (
         translate_opencode_to_atif_events(run)
     )
 
     mixed = export.rstrip() + b"\n" + run
-    _, mixed_payloads = _stream(mixed)
-    assert [p.schema_version for p in mixed_payloads] == ["v2", "run-json"]
+    assert [p.schema_version for p in _stream(mixed)] == ["v2", "run-json"]
     assert list(adapters.iter_events_bytes(mixed, from_format="opencode")) == (
         translate_opencode_to_atif_events(mixed)
     )
 
     parent = fixture("rich_session").read_bytes().rstrip()
     child = fixture("v2_child").read_bytes().rstrip()
-    pair = parent + b"\n" + child + b"\n"
-    assert list(adapters.iter_events_bytes(pair, from_format="opencode")) == (
-        translate_opencode_to_atif_events(pair)
-    )
+    for pair in (parent + b"\n" + child + b"\n", child + b"\n" + parent + b"\n"):
+        assert list(adapters.iter_events_bytes(pair, from_format="opencode")) == (
+            translate_opencode_to_atif_events(pair)
+        )
+
+    corrupt = export.rstrip() + b"\n{not json\n"
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        parse_opencode_stream(corrupt)
+    with pytest.raises(UnsupportedFormatError, match="corrupt record"):
+        list(adapters.iter_events_bytes(corrupt, from_format="opencode"))

@@ -249,6 +249,10 @@ class Builder:
             return True
         return bool(ts and self._fork_created and ts < self._fork_created)
 
+    def mark_native(self) -> None:
+        """Stop treating later steps as copied fork prefix."""
+        self._copied = False
+
     def _stamp_copied(self, body: dict[str, Any]) -> None:
         if self._copied and self._fork_origin:
             body["original_trajectory_id"] = self._fork_origin

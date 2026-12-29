@@ -189,7 +189,8 @@ def test_compaction(name: str, end: int, tmp_path: Path) -> None:
         title = next(
             s
             for s in steps
-            if s.get("extensions", {}).get("ai.opencode", {}).get("message_type") == "title"
+            if s.get("extensions", {}).get("ai.opencode", {}).get("message_type")
+            == "unattributed_cost"
         )
         assert title["metrics"]["cost_usd"] == pytest.approx(source["info"]["cost"] - message_cost)
     assert traj["agent"]["role"] == "build"
