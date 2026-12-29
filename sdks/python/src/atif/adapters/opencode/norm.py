@@ -468,6 +468,21 @@ def is_opencode_export(obj: Any) -> bool:
     return False
 
 
+def is_opencode_session_info(obj: Any) -> bool:
+    """Return ``True`` for a pre-1.2 ``storage/session`` JSON object."""
+    if not isinstance(obj, Mapping) or "schema_version" in obj or "messages" in obj:
+        return False
+    time_obj = obj.get("time")
+    return (
+        str(obj.get("id") or "").startswith("ses_")
+        and bool(as_str(obj.get("projectID")))
+        and isinstance(obj.get("directory"), str)
+        and isinstance(obj.get("version"), str)
+        and isinstance(time_obj, Mapping)
+        and parse_iso_time(time_obj.get("created")) is not None
+    )
+
+
 def is_run_json(obj: Any) -> bool:
     """Return ``True`` for a known ``run --format json`` event."""
     if not isinstance(obj, Mapping):
@@ -506,7 +521,12 @@ def is_future_run_json(obj: Mapping[str, Any]) -> bool:
 
 
 def _is_opencode_record(obj: Mapping[str, Any]) -> bool:
-    return is_opencode_export(obj) or is_run_json(obj) or is_future_run_json(obj)
+    return (
+        is_opencode_export(obj)
+        or is_run_json(obj)
+        or is_future_run_json(obj)
+        or is_opencode_session_info(obj)
+    )
 
 
 def _is_truncated_export(text: str) -> bool:
@@ -559,7 +579,7 @@ def _looks_like_opencode_jsonl(lines: Sequence[str], *, complete_last: bool) -> 
             return matched and idx == last and not complete_last and _cut_json_line(stripped)
         if not isinstance(obj, dict) or not _is_opencode_record(obj):
             return False
-        if is_opencode_export(obj) or is_run_json(obj):
+        if is_opencode_export(obj) or is_run_json(obj) or is_opencode_session_info(obj):
             matched = True
     return matched
 
@@ -572,7 +592,7 @@ def _filename_rejects_opencode(filename: str | None) -> bool:
 
 
 def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = None) -> bool:
-    """Return ``True`` if ``raw`` is an OpenCode export or ``run --format json`` log."""
+    """Return ``True`` if ``raw`` is an OpenCode export, run log, or session JSON."""
     if _filename_rejects_opencode(filename):
         return False
     text = decode_opencode_text(raw)
@@ -580,7 +600,7 @@ def looks_like_opencode(raw: str | bytes | bytearray, *, filename: str | None = 
         return False
     whole = load_json(text) if text.endswith(("}", "]")) else None
     if isinstance(whole, dict):
-        return is_opencode_export(whole) or is_run_json(whole)
+        return is_opencode_export(whole) or is_run_json(whole) or is_opencode_session_info(whole)
     if isinstance(whole, list):
         return bool(whole) and all(is_opencode_export(x) for x in whole)
 

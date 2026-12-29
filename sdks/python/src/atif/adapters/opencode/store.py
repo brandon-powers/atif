@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read-only access to OpenCode's SQLite session store."""
+"""Read-only access to OpenCode's SQLite session store and export files."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.discovery import make_file_session_ref, walk_session_files
 from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef, StoreOpenError
 
+from .folder import session_file_for
 from .norm import MEDIA_REF_RE, as_seq, as_str, load_json, looks_like_opencode
 from .parser import SQLITE_MAGIC, OpenCodeSessionPayload
 from .translator import AGENT_NAME, child_action_ids, translate_opencode_session_to_atif_events
@@ -191,6 +192,8 @@ def find_export_files(location: PathLike | None, agent: str) -> list[SessionRef]
                 head = fh.read(65_536)
                 if len(head) == 65_536 and b"\n" not in head:
                     head += fh.readline(16 * 1024 * 1024)
+            if session_file_for(ref.path):
+                continue
             if looks_like_opencode(head, filename=str(ref.path)):
                 found.append(ref)
     return found
@@ -463,6 +466,13 @@ class OpenCodeStoreSession:
     ) -> Iterator[dict[str, Any]]:
         """Yield ATIF v2.0 ``EventRecord`` dicts for ``ref``."""
         opts = options or ConvertOptions()
+        if ref.extra.get("schema") != "folder" and ref.path is None:
+            match = next((r for r in self.discover() if r.session_id == ref.session_id), None)
+            if match is not None:
+                ref = match
+        if ref.extra.get("schema") == "folder":
+            yield from self._folder_events(ref, opts)
+            return
         if ref.path is not None and self._adapter is not None:
             if opts.filename is None:
                 opts = replace(opts, filename=str(ref.path))
@@ -487,6 +497,35 @@ class OpenCodeStoreSession:
         yield from translate_opencode_session_to_atif_events(
             payload, session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
         )
+
+    def _folder_events(self, ref: SessionRef, opts: ConvertOptions) -> Iterator[dict[str, Any]]:
+        from .folder import load_folder_session
+
+        storage = as_str(ref.extra.get("storage"))
+        if not storage:
+            raise FileNotFoundError(f"OpenCode session {ref.session_id!r} not found.")
+        root = Path(storage)
+        payload = load_folder_session(root, ref.session_id)
+        if parent := as_str(payload.info.get("parentID")):
+            payload.parent_action_id = self._folder_child_actions(root, parent).get(
+                ref.session_id, ""
+            )
+        yield from translate_opencode_session_to_atif_events(
+            payload, session_id=opts.session_id or "", trajectory_id=opts.trajectory_id or ""
+        )
+
+    def _folder_child_actions(self, root: Path, parent: str) -> dict[str, str]:
+        from .folder import load_folder_session
+
+        cache = (str(root), parent)
+        if cache not in self._children:
+            try:
+                payload = load_folder_session(root, parent)
+                events = translate_opencode_session_to_atif_events(payload)
+            except FileNotFoundError:
+                events = []
+            self._children[cache] = child_action_ids(events)
+        return self._children[cache]
 
     def _locate(self, ref: SessionRef) -> tuple[str, _Schema]:
         for candidate in (ref, None):

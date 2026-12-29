@@ -443,3 +443,103 @@ def test_db_fork_and_share_fields(tmp_path: Path) -> None:
     shared = make_db(tmp_path / "s.db", "v1_rich_db", "UPDATE session SET share_url = 'https://s'")
     trajs = [t for t, _ in _load(shared, tmp_path).values()]
     assert trajs[0]["extensions"]["ai.opencode"]["share_url"] == "https://s"
+
+
+def _write_constructed_folder_tree(root: Path, export_name: str) -> Path:
+    """Write a pre-1.2 storage tree from a V1 export.
+
+    This is a layout reconstruction for tests. It is not a real pre-1.2 capture.
+    """
+    export = load_export(export_name)
+    info = export["info"]
+    storage = root / "storage"
+    session_dir = storage / "session" / info["projectID"]
+    session_dir.mkdir(parents=True)
+    (storage / "message").mkdir()
+    (storage / "part").mkdir()
+    (storage / "project").mkdir()
+    (session_dir / f"{info['id']}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    (storage / "project" / f"{info['projectID']}.json").write_text(
+        json.dumps({"id": info["projectID"], "vcs": "git", "worktree": info.get("directory", "")}),
+        encoding="utf-8",
+    )
+    for message in export["messages"]:
+        msg = message["info"]
+        msg_dir = storage / "message" / info["id"]
+        msg_dir.mkdir(exist_ok=True)
+        (msg_dir / f"{msg['id']}.json").write_text(json.dumps(msg, indent=2), encoding="utf-8")
+        part_dir = storage / "part" / msg["id"]
+        part_dir.mkdir(exist_ok=True)
+        for part in message["parts"]:
+            (part_dir / f"{part['id']}.json").write_text(
+                json.dumps(part, indent=2), encoding="utf-8"
+            )
+    return storage
+
+
+def test_constructed_folder_tree_matches_v1_export(tmp_path: Path) -> None:
+    storage = _write_constructed_folder_tree(tmp_path / "data", "v1_export")
+    loaded = _load(storage, tmp_path)
+    export_traj, export_steps = convert("v1_export", tmp_path)
+    ((traj, steps),) = loaded.values()
+    assert traj["id"] == export_traj["id"]
+    assert [s.get("source") for s in steps] == [s.get("source") for s in export_steps]
+    session = next(storage.glob("session/*/*.json"))
+    with adapters.open_store("opencode", location=session) as store:
+        (ref,) = store.discover()
+        assert ref.session_id == export_traj["id"]
+        assert list(store.iter_events(ref))
+    raw = session.read_bytes()
+    assert adapters.detect_adapter_bytes(raw, filename=str(session)) == "opencode"
+    converted = validate(list(adapters.iter_events(session, from_format="opencode")), tmp_path)
+    assert split(converted)[0]["id"] == export_traj["id"]
+
+
+def test_folder_session_json_without_tree_is_rejected(tmp_path: Path) -> None:
+    info = load_export("v1_legacy")["info"]
+    raw = json.dumps(info).encode()
+    assert adapters.detect_adapter_bytes(raw) == "opencode"
+    with pytest.raises(UnsupportedFormatError, match="storage/session"):
+        list(adapters.iter_events_bytes(raw, from_format="opencode"))
+    lone = tmp_path / "ses.json"
+    lone.write_bytes(raw)
+    with pytest.raises(UnsupportedFormatError, match="storage/session"):
+        list(adapters.iter_events_bytes(lone.read_bytes(), from_format="opencode"))
+
+
+def test_default_discovery_reads_folder_storage_without_a_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "xdg" / "opencode"
+    _write_constructed_folder_tree(data, "v1_legacy")
+    refs = adapters.discover_sessions("opencode")
+    assert [ref.extra.get("schema") for ref in refs] == ["folder"]
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert adapters.discover_sessions("opencode")
+
+
+def _real_folder_capture() -> Path | None:
+    for path in FIXTURES.rglob("storage"):
+        if (path / "session").is_dir() and (path / "message").is_dir() and (path / "part").is_dir():
+            return path
+    return None
+
+
+def test_real_folder_capture_discovers_when_present(tmp_path: Path) -> None:
+    storage = _real_folder_capture()
+    if storage is None:
+        pytest.skip("no real pre-1.2 folder capture in fixtures yet")
+    loaded = _load(storage, tmp_path)
+    assert loaded
+    for traj, steps in loaded.values():
+        assert traj["id"]
+        assert steps
+
+
+def test_database_hides_migrated_folder_copy(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    _write_constructed_folder_tree(data, "v1_export")
+    make_db(data / "opencode.db", "v1_rich_db")
+    refs = adapters.discover_sessions("opencode", location=data)
+    assert refs
+    assert all(ref.extra.get("schema") != "folder" for ref in refs)

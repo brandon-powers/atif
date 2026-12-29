@@ -154,6 +154,11 @@ def test_is_opencode_export_guard() -> None:
     assert not is_opencode_export(["nope"])
     for name in ("claude-code", "antigravity-cli"):
         assert not adapters.get_adapter(name).detect(fixture("minimal").read_bytes())
+    session_info = json.dumps(load_export("v1_legacy")["info"]).encode()
+    assert looks_like_opencode(session_info)
+    assert adapters.detect_adapter_bytes(session_info) == "opencode"
+    for name in ("claude-code", "codex", "antigravity-cli", "cursor-cli"):
+        assert not adapters.get_adapter(name).detect(session_info)
 
 
 def test_bom_prefixed_export_is_detected_and_converted(tmp_path: Path) -> None:

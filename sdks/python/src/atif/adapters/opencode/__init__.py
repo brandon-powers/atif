@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import io
 from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -34,11 +35,14 @@ from atif.adapters.protocol import (
     StoreSession,
 )
 from atif.adapters.streams import write_event_stream
+from atif.errors import UnsupportedFormatError
 
-from .norm import looks_like_opencode
+from .folder import find_folder_sessions, load_folder_session_from_path
+from .norm import decode_opencode_text, is_opencode_session_info, load_json, looks_like_opencode
 from .parser import iter_opencode_stream_payloads
 from .store import (
     OpenCodeStoreSession,
+    default_data_dirs,
     find_export_files,
     is_file,
     resolve_opencode_db_paths,
@@ -46,6 +50,7 @@ from .store import (
 from .translator import (
     AGENT_NAME,
     iter_translate_opencode_payloads,
+    translate_opencode_session_to_atif_events,
     translate_opencode_to_atif_events,
 )
 
@@ -54,7 +59,7 @@ class OpenCodeAdapter:
     """Built-in zero-dependency ATIF v2.0 adapter and SQLite session store for OpenCode.
 
     Reads v2.x and legacy v1.x ``opencode.db`` databases, ``session export`` JSON/JSONL,
-    and ``run --format json`` NDJSON streams.
+    ``run --format json`` NDJSON streams, and pre-1.2 ``storage/session|message|part`` trees.
     """
 
     format: ClassVar[str] = AGENT_NAME
@@ -69,7 +74,7 @@ class OpenCodeAdapter:
         version=__version__,
         description=(
             "OpenCode v1/v2 read-only opencode.db store, session exports, "
-            "and run --format json logs."
+            "run --format json logs, and pre-1.2 JSON-folder storage."
         ),
         source="builtin",
         emits_format=ATIF_V2_EVENTS_FORMAT,
@@ -77,7 +82,7 @@ class OpenCodeAdapter:
     )
 
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
-        """Return ``True`` if ``sample`` looks like an OpenCode export or JSON event stream."""
+        """Return ``True`` if ``sample`` looks like an OpenCode export, run log, or session JSON."""
         return looks_like_opencode(sample, filename=filename)
 
     def iter_events(
@@ -86,7 +91,23 @@ class OpenCodeAdapter:
         """Yield ATIF v2.0 ``EventRecord`` dicts parsed from an OpenCode export or JSONL stream."""
         opts = options or ConvertOptions()
         sid_opt, tid_opt = opts.session_id or "", opts.trajectory_id or ""
-        payloads_or_raw = iter_opencode_stream_payloads(stream)
+        if opts.filename:
+            payload = load_folder_session_from_path(Path(opts.filename).expanduser())
+            if payload is not None:
+                yield from translate_opencode_session_to_atif_events(
+                    payload, session_id=sid_opt, trajectory_id=tid_opt
+                )
+                return
+        peeked = stream.read()
+        text = decode_opencode_text(peeked)
+        whole = load_json(text) if text.startswith("{") and text.endswith("}") else None
+        if is_opencode_session_info(whole):
+            raise UnsupportedFormatError(
+                "OpenCode pre-1.2 session JSON needs its storage/session, storage/message, "
+                "and storage/part files; use 'atif sync --from opencode --in <storage-dir>' "
+                "or convert the session file from that tree."
+            )
+        payloads_or_raw = iter_opencode_stream_payloads(io.BytesIO(peeked))
         if isinstance(payloads_or_raw, (bytes, bytearray)):
             yield from translate_opencode_to_atif_events(
                 payloads_or_raw, session_id=sid_opt, trajectory_id=tid_opt
@@ -120,13 +141,26 @@ class OpenCodeAdapter:
             loc = Path(location).expanduser() if location is not None else None
             dbs = resolve_opencode_db_paths(location, self.default_locations)
             files = find_export_files(location, self.info.format)
-            if loc is not None and is_file(loc) and not dbs and not files:
+            folders = find_folder_sessions(
+                location,
+                self.info.format,
+                default_data_dirs(self.default_locations) if location is None else (),
+            )
+            if dbs:
+                # Prefer SQLite when a migrated database already holds the same session.
+                probe = OpenCodeStoreSession(dbs, agent=self.info.format)
+                try:
+                    db_ids = {ref.session_id for ref in probe.discover()}
+                finally:
+                    probe.close()
+                folders = [ref for ref in folders if ref.session_id not in db_ids]
+            if loc is not None and is_file(loc) and not dbs and not files and not folders:
                 raise StoreOpenError(f"{loc} is not an OpenCode database or session export.")
             session = OpenCodeStoreSession(
                 dbs,
                 agent=self.info.format,
                 explicit=loc is not None,
-                files=files,
+                files=[*files, *folders],
                 adapter=self,
             )
             try:

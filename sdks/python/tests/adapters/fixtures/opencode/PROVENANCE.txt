@@ -2,8 +2,8 @@ OpenCode fixture provenance
 
 Sibling adapters keep two to four golden pairs in a flat fixtures/<adapter>/
 directory. OpenCode keeps the same pair layout, plus extra real captures,
-because one harness has V1 exports, V2 exports, run --format json logs, and a
-SQLite store.
+because one harness has V1 exports, V2 exports, run --format json logs, a
+SQLite store, and pre-1.2 JSON-folder storage.
 
 Layout
 - Top-level *.jsonl files are the sibling-style core set: V2 minimal, rich
