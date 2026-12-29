@@ -445,53 +445,242 @@ def test_db_fork_and_share_fields(tmp_path: Path) -> None:
     assert trajs[0]["extensions"]["ai.opencode"]["share_url"] == "https://s"
 
 
+# OpenCode v1.1.65 storage records. Later V1 exports add session-level fields
+# that a pre-1.2 folder never wrote.
+_SESSION_INFO_KEYS = (
+    "id",
+    "slug",
+    "projectID",
+    "directory",
+    "parentID",
+    "summary",
+    "share",
+    "title",
+    "version",
+    "time",
+    "permission",
+    "revert",
+)
+_SESSION_TIME_KEYS = ("created", "updated", "compacting", "archived")
+_SESSION_SUMMARY_KEYS = ("additions", "deletions", "files", "diffs")
+_USER_MESSAGE_KEYS = (
+    "id",
+    "sessionID",
+    "role",
+    "time",
+    "format",
+    "summary",
+    "agent",
+    "model",
+    "system",
+    "tools",
+    "variant",
+)
+_ASSISTANT_MESSAGE_KEYS = (
+    "id",
+    "sessionID",
+    "role",
+    "time",
+    "error",
+    "parentID",
+    "modelID",
+    "providerID",
+    "mode",
+    "agent",
+    "path",
+    "summary",
+    "cost",
+    "tokens",
+    "structured",
+    "variant",
+    "finish",
+)
+_PART_KEYS = {
+    "text": (
+        "id",
+        "sessionID",
+        "messageID",
+        "type",
+        "text",
+        "synthetic",
+        "ignored",
+        "time",
+        "metadata",
+    ),
+    "reasoning": ("id", "sessionID", "messageID", "type", "text", "metadata", "time"),
+    "file": ("id", "sessionID", "messageID", "type", "mime", "filename", "url", "source"),
+    "tool": ("id", "sessionID", "messageID", "type", "callID", "tool", "state", "metadata"),
+    "step-start": ("id", "sessionID", "messageID", "type", "snapshot"),
+    "step-finish": ("id", "sessionID", "messageID", "type", "reason", "snapshot", "cost", "tokens"),
+    "snapshot": ("id", "sessionID", "messageID", "type", "snapshot"),
+    "patch": ("id", "sessionID", "messageID", "type", "hash", "files"),
+    "agent": ("id", "sessionID", "messageID", "type", "name", "source"),
+    "retry": ("id", "sessionID", "messageID", "type", "attempt", "error", "time"),
+    "compaction": ("id", "sessionID", "messageID", "type", "auto"),
+    "subtask": (
+        "id",
+        "sessionID",
+        "messageID",
+        "type",
+        "prompt",
+        "description",
+        "agent",
+        "model",
+        "command",
+    ),
+}
+
+
+def _pick(record: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: record[key] for key in keys if key in record}
+
+
+def _write_storage_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _v165_session_info(info: dict[str, Any]) -> dict[str, Any]:
+    session = _pick(info, _SESSION_INFO_KEYS)
+    if isinstance(session.get("time"), dict):
+        session["time"] = _pick(session["time"], _SESSION_TIME_KEYS)
+    if isinstance(session.get("summary"), dict):
+        session["summary"] = _pick(session["summary"], _SESSION_SUMMARY_KEYS)
+        session["summary"].pop("diffs", None)
+    return session
+
+
+def _v165_message(info: dict[str, Any]) -> dict[str, Any]:
+    if info.get("role") == "user":
+        message = _pick(info, _USER_MESSAGE_KEYS)
+        if isinstance(message.get("time"), dict):
+            message["time"] = _pick(message["time"], ("created",))
+        if isinstance(message.get("model"), dict):
+            message["model"] = _pick(message["model"], ("providerID", "modelID"))
+        return message
+    message = _pick(info, _ASSISTANT_MESSAGE_KEYS)
+    if isinstance(message.get("time"), dict):
+        message["time"] = _pick(message["time"], ("created", "completed"))
+    return message
+
+
+def _v165_part(part: dict[str, Any]) -> dict[str, Any]:
+    keys = _PART_KEYS.get(str(part.get("type") or ""), ())
+    return _pick(part, keys) if keys else dict(part)
+
+
 def _write_constructed_folder_tree(root: Path, export_name: str) -> Path:
     """Write a pre-1.2 storage tree from a V1 export.
 
-    This is a layout reconstruction for tests. It is not a real pre-1.2 capture.
+    Payloads are projected onto OpenCode v1.1.65 ``Session.Info``,
+    ``MessageV2.Info``, ``MessageV2.Part``, and ``Project.Info`` records.
+    This is a constructed reconstruction for tests. It is not a real pre-1.2
+    capture. Message content and ``version`` stay those of the source export
+    so token layout still matches that capture.
     """
     export = load_export(export_name)
     info = export["info"]
+    session = _v165_session_info(info)
     storage = root / "storage"
-    session_dir = storage / "session" / info["projectID"]
-    session_dir.mkdir(parents=True)
-    (storage / "message").mkdir()
-    (storage / "part").mkdir()
-    (storage / "project").mkdir()
-    (session_dir / f"{info['id']}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
-    (storage / "project" / f"{info['projectID']}.json").write_text(
-        json.dumps({"id": info["projectID"], "vcs": "git", "worktree": info.get("directory", "")}),
-        encoding="utf-8",
+    created = info["time"]["created"]
+    updated = info["time"]["updated"]
+    worktree = info.get("directory", "")
+    (storage / "session" / info["projectID"]).mkdir(parents=True)
+    (storage / "message").mkdir(parents=True, exist_ok=True)
+    (storage / "part").mkdir(parents=True, exist_ok=True)
+    (storage / "migration").write_text("2", encoding="utf-8")
+    _write_storage_json(storage / "session" / info["projectID"] / f"{info['id']}.json", session)
+    _write_storage_json(
+        storage / "project" / f"{info['projectID']}.json",
+        {
+            "id": info["projectID"],
+            "worktree": worktree,
+            "vcs": "git",
+            "sandboxes": [worktree] if worktree else [],
+            "time": {"created": created, "updated": updated},
+        },
     )
+    diffs = []
+    if isinstance(info.get("summary"), dict) and isinstance(info["summary"].get("diffs"), list):
+        diffs = info["summary"]["diffs"]
+    _write_storage_json(storage / "session_diff" / f"{info['id']}.json", diffs)
+    _write_storage_json(storage / "todo" / f"{info['id']}.json", [])
+    permission = info.get("permission") if isinstance(info.get("permission"), list) else []
+    _write_storage_json(storage / "permission" / f"{info['projectID']}.json", permission)
+    share = info.get("share") if isinstance(info.get("share"), dict) else None
+    if share and share.get("url"):
+        _write_storage_json(
+            storage / "session_share" / f"{info['id']}.json",
+            {"id": info["id"], "secret": "constructed", "url": share["url"]},
+        )
     for message in export["messages"]:
-        msg = message["info"]
-        msg_dir = storage / "message" / info["id"]
-        msg_dir.mkdir(exist_ok=True)
-        (msg_dir / f"{msg['id']}.json").write_text(json.dumps(msg, indent=2), encoding="utf-8")
-        part_dir = storage / "part" / msg["id"]
-        part_dir.mkdir(exist_ok=True)
+        msg = _v165_message(message["info"])
+        _write_storage_json(storage / "message" / info["id"] / f"{msg['id']}.json", msg)
         for part in message["parts"]:
-            (part_dir / f"{part['id']}.json").write_text(
-                json.dumps(part, indent=2), encoding="utf-8"
-            )
+            stored = _v165_part(part)
+            _write_storage_json(storage / "part" / msg["id"] / f"{stored['id']}.json", stored)
     return storage
+
+
+def _assert_constructed_v165_tree(storage: Path, export_name: str) -> dict[str, Any]:
+    export = load_export(export_name)
+    info = export["info"]
+    session_path = storage / "session" / info["projectID"] / f"{info['id']}.json"
+    session = json.loads(session_path.read_text(encoding="utf-8"))
+    assert set(session) <= set(_SESSION_INFO_KEYS)
+    assert {"id", "slug", "projectID", "directory", "title", "version", "time"} <= set(session)
+    assert not {"path", "agent", "model", "cost", "tokens", "workspaceID", "metadata"} & set(
+        session
+    )
+    assert isinstance(session["time"]["created"], int)
+    assert isinstance(session["time"]["updated"], int)
+    project = json.loads(
+        (storage / "project" / f"{info['projectID']}.json").read_text(encoding="utf-8")
+    )
+    assert {"id", "worktree", "time", "sandboxes"} <= set(project)
+    assert isinstance(project["time"]["created"], int)
+    assert isinstance(project["time"]["updated"], int)
+    assert (storage / "migration").read_text(encoding="utf-8") == "2"
+    assert (storage / "session_diff" / f"{info['id']}.json").is_file()
+    assert json.loads((storage / "todo" / f"{info['id']}.json").read_text(encoding="utf-8")) == []
+    assert (storage / "permission" / f"{info['projectID']}.json").is_file()
+    for message in export["messages"]:
+        stored = json.loads(
+            (storage / "message" / info["id"] / f"{message['info']['id']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        allowed = _USER_MESSAGE_KEYS if stored.get("role") == "user" else _ASSISTANT_MESSAGE_KEYS
+        assert set(stored) <= set(allowed)
+        assert isinstance(stored["time"]["created"], int)
+        if stored.get("role") == "user":
+            assert set(stored.get("model") or {}) <= {"providerID", "modelID"}
+        for part in message["parts"]:
+            part_path = storage / "part" / message["info"]["id"] / f"{part['id']}.json"
+            stored_part = json.loads(part_path.read_text(encoding="utf-8"))
+            keys = _PART_KEYS[part["type"]]
+            assert set(stored_part) <= set(keys)
+            if part["type"] == "file":
+                assert "synthetic" not in stored_part
+    return session
 
 
 def test_constructed_folder_tree_matches_v1_export(tmp_path: Path) -> None:
     storage = _write_constructed_folder_tree(tmp_path / "data", "v1_export")
+    session = _assert_constructed_v165_tree(storage, "v1_export")
     loaded = _load(storage, tmp_path)
     export_traj, export_steps = convert("v1_export", tmp_path)
     ((traj, steps),) = loaded.values()
     assert traj["id"] == export_traj["id"]
     assert [s.get("source") for s in steps] == [s.get("source") for s in export_steps]
-    session = next(storage.glob("session/*/*.json"))
-    with adapters.open_store("opencode", location=session) as store:
+    session_path = storage / "session" / session["projectID"] / f"{session['id']}.json"
+    with adapters.open_store("opencode", location=session_path) as store:
         (ref,) = store.discover()
         assert ref.session_id == export_traj["id"]
         assert list(store.iter_events(ref))
-    raw = session.read_bytes()
-    assert adapters.detect_adapter_bytes(raw, filename=str(session)) == "opencode"
-    converted = validate(list(adapters.iter_events(session, from_format="opencode")), tmp_path)
+    raw = session_path.read_bytes()
+    assert adapters.detect_adapter_bytes(raw, filename=str(session_path)) == "opencode"
+    converted = validate(list(adapters.iter_events(session_path, from_format="opencode")), tmp_path)
     assert split(converted)[0]["id"] == export_traj["id"]
 
 
@@ -511,7 +700,8 @@ def test_default_discovery_reads_folder_storage_without_a_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data = tmp_path / "xdg" / "opencode"
-    _write_constructed_folder_tree(data, "v1_legacy")
+    storage = _write_constructed_folder_tree(data, "v1_legacy")
+    _assert_constructed_v165_tree(storage, "v1_legacy")
     refs = adapters.discover_sessions("opencode")
     assert [ref.extra.get("schema") for ref in refs] == ["folder"]
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))

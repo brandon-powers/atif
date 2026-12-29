@@ -163,10 +163,10 @@ Full inventory: [`tests/adapters/fixtures/opencode/PROVENANCE.txt`](../../../../
 | Core JSONL pairs | top-level `*.jsonl` + `*.expected.atif.jsonl` | Sibling-style set: V2 minimal, rich tools, compaction, run log; V1 export, 1.2.0 legacy export, V1 run log. |
 | Scenario captures | `captures/*.jsonl` + goldens | Extra real (or scripted) sessions: tools, MCP, fork, errors, location switch, and similar. |
 | SQL dumps | `captures/*_db.sql` | Session tables from real databases. Store tests load them. No JSONL golden. |
-| Folder trees | constructed in tests | Layout reconstruction from a V1 export. Not a capture. |
+| Folder trees | constructed in tests | V1 export projected onto the v1.1.65 `storage/` records. Not a capture. |
 
 **Real captures** were recorded from OpenCode 1.19.6, 2.0.0, and 2.6.7 with built-in models. Local paths in those files are placeholders.
 
 **Scripted captures** are still real OpenCode output, recorded with a fake provider where a live run did not produce the needed state: `v1_legacy.jsonl` (1.2.0), `captures/v2_0_compaction.jsonl` (2.0.0), and `captures/v1_error.jsonl` (1.19.6).
 
-**Constructed inputs** are edits of a captured session (retry, running status, user-started shell, reasoning signature, failed V2 compaction) or a reconstructed pre-1.2 `storage/` tree. Those edits are not captures. `test_real_folder_capture_discovers_when_present` uses a real pre-1.2 tree if one is later added under the fixtures; until then it skips. Folder support does not wait on that capture.
+**Constructed inputs** are edits of a captured session (retry, running status, user-started shell, reasoning signature, failed V2 compaction) or a reconstructed pre-1.2 `storage/` tree whose JSON files follow the v1.1.65 storage schema. Those edits are not captures. `test_real_folder_capture_discovers_when_present` uses a real pre-1.2 tree if one is later added under the fixtures; until then it skips. Folder support does not wait on that capture.
