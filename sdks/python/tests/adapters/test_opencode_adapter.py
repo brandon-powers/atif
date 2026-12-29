@@ -463,6 +463,15 @@ def test_run_json_standalone_error(tmp_path: Path) -> None:
     assert steps[0]["source"] == "system" and traj["status"] == "failed"
 
 
+def test_model_patch_without_provider_keeps_previous_model(tmp_path: Path) -> None:
+    data = load_export("minimal")
+    data["messages"][-2]["model"] = {"id": "fake-2"}
+    data["info"]["model"] = {"id": "fake-2"}
+    traj, steps = convert(data, tmp_path)
+    assert traj["agent"]["model"] == {"name": "fake-1", "provider": "fake"}
+    assert steps[-1]["model"] == {"name": "fake-2"}
+
+
 def test_duplicate_call_ids_are_scoped(tmp_path: Path) -> None:
     data = load_export("rich_session")
     tools = [c for m in data["messages"] for c in m.get("content", []) if c["type"] == "tool"]

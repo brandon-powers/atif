@@ -442,7 +442,9 @@ class Builder:
             return []
         patch: dict[str, Any] = {}
         agent: dict[str, Any] = {}
-        if self.model[0] and self.model != self.header_model:
+        # A model patch without a provider merges onto the previous provider, so skip it.
+        loses_provider = bool(self.header_model[1]) and not self.model[1]
+        if self.model[0] and self.model != self.header_model and not loses_provider:
             meta = model_meta(self.model)
             if self.header_model[2] and not self.model[2]:
                 meta["parameters"] = {}

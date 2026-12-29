@@ -109,11 +109,21 @@ class OpenCodeAdapter:
         @contextmanager
         def _ctx() -> Generator[StoreSession, None, None]:
             dbs = resolve_opencode_db_paths(location, self.default_locations)
+            files = find_export_files(location, self.info.format)
+            if (
+                location is not None
+                and Path(location).expanduser().is_file()
+                and not dbs
+                and not files
+            ):
+                raise ValueError(
+                    f"{Path(location).expanduser()} is not an OpenCode database or session export."
+                )
             session = OpenCodeStoreSession(
                 dbs,
                 agent=self.info.format,
                 explicit=location is not None and dbs == [Path(location).expanduser()],
-                files=find_export_files(location, self.info.format),
+                files=files,
                 adapter=self,
             )
             try:

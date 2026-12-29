@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
+import warnings
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -209,6 +211,13 @@ def test_unrelated_inputs_do_not_break_discovery(tmp_path: Path) -> None:
     broken.write_bytes(make_db(tmp_path / "ok.db", "v2_media_db").read_bytes()[:100])
     with pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"):
         adapters.discover_sessions("opencode", location=broken)
+    notes = tmp_path / "notes.json"
+    notes.write_text('{"a": 1}')
+    with pytest.raises(ValueError, match="not an OpenCode database or session export"):
+        adapters.discover_sessions("opencode", location=notes)
+    export = tmp_path / "session.json"
+    shutil.copy(fixture("minimal"), export)
+    assert adapters.discover_sessions("opencode", location=export)
 
 
 def test_sessions_without_steps_are_hidden(tmp_path: Path) -> None:
@@ -302,6 +311,49 @@ def test_duplicate_sessions_prefer_the_newest(tmp_path: Path) -> None:
     finally:
         session.close()
     assert ref.extra["db_path"] == str(new.resolve())
+
+
+def test_corrupt_database_and_wal_snapshot(tmp_path: Path) -> None:
+    db = make_db(tmp_path / "corrupt.db", "v2_media_db")
+    raw = bytearray(db.read_bytes())
+    page = int.from_bytes(raw[16:18], "big")
+    page = 65536 if page == 1 else page
+    with closing(sqlite3.connect(db)) as conn:
+        root = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'session_v2'"
+        ).fetchone()[0]
+    raw[(root - 1) * page : root * page] = b"\xff" * page
+    db.write_bytes(raw)
+    with pytest.raises(ValueError, match="Failed to read OpenCode SQLite database"):
+        adapters.discover_sessions("opencode", location=db)
+
+    wal = make_db(tmp_path / "wal" / "opencode.db", "v2_media_db")
+    with closing(sqlite3.connect(wal, isolation_level=None)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "UPDATE session_part SET data = ? WHERE ordinal = 0 AND type = 'text'",
+            ('{"type":"text","text":"committed wal frame"}',),
+        )
+        assert wal.with_name("opencode.db-wal").stat().st_size > 0
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE session_v2 SET title = 'Uncommitted'")
+        writer.execute(
+            "UPDATE session_part SET data = ? WHERE ordinal = 0 AND type = 'text'",
+            ('{"type":"text","text":"uncommitted dirty"}',),
+        )
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with adapters.open_store("opencode", location=wal) as store:
+                    (ref,) = store.discover()
+                    dumped = json.dumps(list(store.iter_events(ref)))
+            assert not caught
+            assert ref.session_id == "ses_d3fa0cfa8ffevXRooQfbzdBbJ9"
+            assert "committed wal frame" in dumped
+            assert "uncommitted dirty" not in dumped
+        finally:
+            writer.execute("ROLLBACK")
 
 
 def test_db_fork_and_share_fields(tmp_path: Path) -> None:

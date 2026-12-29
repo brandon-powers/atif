@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,7 +33,7 @@ from atif.adapters.opencode.parser import (
 )
 from atif.errors import UnsupportedFormatError
 
-from .helpers_opencode import CAPTURES, FIXTURES, encode, fixture, load_export, load_run
+from .helpers_opencode import CAPTURES, FIXTURES, convert, encode, fixture, load_export, load_run
 
 ALL_FIXTURES = sorted([*FIXTURES.glob("*.jsonl"), *CAPTURES.glob("*.jsonl")])
 ALL_FIXTURES = [p for p in ALL_FIXTURES if ".expected." not in p.name]
@@ -128,6 +129,16 @@ def test_is_opencode_export_guard() -> None:
     assert not is_opencode_export(["nope"])
     for name in ("claude-code", "antigravity-cli"):
         assert not adapters.get_adapter(name).detect(fixture("minimal").read_bytes())
+
+
+def test_bom_prefixed_export_is_detected_and_converted(tmp_path: Path) -> None:
+    raw = b"  \xef\xbb\xbf" + fixture("minimal").read_bytes()
+    assert looks_like_opencode(raw)
+    assert adapters.detect_adapter_bytes(raw) == "opencode"
+    plain = convert("minimal", tmp_path)
+    marked = convert(raw, tmp_path)
+    assert marked[0]["id"] == plain[0]["id"]
+    assert [s["source"] for s in marked[1]] == [s["source"] for s in plain[1]]
 
 
 def test_shared_jsonl_parser_keeps_unicode_line_separators() -> None:

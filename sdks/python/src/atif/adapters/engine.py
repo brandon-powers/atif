@@ -1581,7 +1581,12 @@ def run_discover_sessions(
                 continue
             seen_formats.add(info.format)
             fmt = info.format
-            for ref in _discover_from_store(adapter, explicit_locs):
+            try:
+                found = _discover_from_store(adapter, explicit_locs)
+            except ValueError:
+                # An explicit file for another harness is not an error in an unscoped scan.
+                continue
+            for ref in found:
                 if ref.path is None:
                     results.append(ref)
                     continue
