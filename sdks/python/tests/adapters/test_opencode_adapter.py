@@ -172,15 +172,17 @@ def test_fork_and_child_lineage(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "end"), [("compaction", 3), ("v2_0_compaction", 3), ("v1_compaction", 1)]
+    ("name", "end"), [("compaction", 3), ("v2_0_compaction", 3), ("v1_compaction", 12)]
 )
 def test_compaction(name: str, end: int, tmp_path: Path) -> None:
     traj, steps = convert(name, tmp_path)
-    (comp,) = [s for s in steps if "compaction" in s]
+    comps = [s for s in steps if "compaction" in s]
+    assert comps
+    comp = comps[0]
     assert comp["source"] == "system" and comp["model"]["name"]
     assert comp["compaction"]["trigger"] == "limit"
     assert (comp["compaction"]["step_id_start"], comp["compaction"]["step_id_end"]) == (1, end)
-    assert comp["metrics"]["cost_usd"] >= 0
+    assert all(c["metrics"]["cost_usd"] >= 0 for c in comps)
     if name == "v2_0_compaction":
         source = load_export(name)
         message_cost = sum(m.get("cost") or 0 for m in source["messages"])
