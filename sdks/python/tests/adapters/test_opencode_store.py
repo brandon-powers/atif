@@ -177,16 +177,13 @@ def test_media_refs_are_hydrated(tmp_path: Path) -> None:
 
 
 def test_default_locations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = adapters.get_session_store("opencode")
     data = tmp_path / "xdg" / "opencode"
     db = make_db(data / "opencode.db", "v2_media_db")
     make_db(data / "opencode-next.db", "v2_media_db")
-    assert adapters.existing_locations(store) == [data]
     assert len(adapters.discover_sessions("opencode")) == 1
 
     custom = make_db(tmp_path / "elsewhere" / "custom.db", "v1_rich_db")
     monkeypatch.setenv("OPENCODE_DB", str(custom))
-    assert adapters.existing_locations(store) == [custom.parent]
     assert len(adapters.discover_sessions("opencode")) == 2
     monkeypatch.setenv("OPENCODE_DB", "opencode.db")
     assert resolve_opencode_db_paths(None, ("~/.local/share/opencode",)) == [db]

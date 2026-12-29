@@ -42,7 +42,6 @@ from .store import (
     find_export_files,
     is_file,
     resolve_opencode_db_paths,
-    resolved_locations,
 )
 from .translator import (
     AGENT_NAME,
@@ -112,10 +111,6 @@ class OpenCodeAdapter:
             options=options,
             meta_extensions=meta_ext,
         )
-
-    def resolved_locations(self) -> list[str]:
-        """Return the data directories OpenCode uses under the current environment."""
-        return resolved_locations(self.default_locations)
 
     def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
         """Open a read-only :class:`StoreSession` over OpenCode databases or export files."""

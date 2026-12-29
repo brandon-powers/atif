@@ -128,13 +128,11 @@ def walk_session_files(
 
 def existing_locations(locations: Sequence[str] | Any) -> list[Path]:
     """Return expanded, existing non-symlink directories for a store/adapter or location list."""
-    raw: Sequence[str]
-    if isinstance(locations, Sequence) and not isinstance(locations, (str, bytes)):
-        raw = locations
-    elif callable(resolve := getattr(locations, "resolved_locations", None)):
-        raw = resolve()
-    else:
-        raw = adapter_default_locations(locations)
+    raw = (
+        locations
+        if isinstance(locations, Sequence) and not isinstance(locations, (str, bytes))
+        else adapter_default_locations(locations)
+    )
     return dedup_roots(Path(item).expanduser() for item in raw)
 
 

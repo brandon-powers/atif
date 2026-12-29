@@ -140,15 +140,6 @@ def default_data_dirs(default_locations: Sequence[str]) -> list[Path]:
     return [Path(loc).expanduser() for loc in default_locations]
 
 
-def resolved_locations(default_locations: Sequence[str]) -> list[str]:
-    """Return the directories holding OpenCode data under the current environment."""
-    dirs = default_data_dirs(default_locations)
-    env_db = os.environ.get("OPENCODE_DB", "").strip()
-    if dirs and env_db and env_db != ":memory:":
-        return [str((dirs[0] / Path(env_db).expanduser()).parent)]
-    return [str(d) for d in dirs]
-
-
 def resolve_opencode_db_paths(
     location: PathLike | None, default_locations: Sequence[str]
 ) -> list[Path]:
@@ -530,5 +521,4 @@ __all__ = [
     "find_export_files",
     "is_file",
     "resolve_opencode_db_paths",
-    "resolved_locations",
 ]
