@@ -178,15 +178,42 @@ def _items(text: str) -> list[dict[str, Any]]:
     return _jsonl_objects(text.split("\n"))
 
 
+_JSON_LITERALS = ("true", "false", "null")
+_JSON_NUMBER_PREFIX = re.compile(r"-?(?:0|[1-9]\d*)?(?:\.\d*)?(?:[eE][+-]?\d*)?")
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def _cut_json_line(line: str) -> bool:
+    """Return ``True`` if ``line`` is a JSON value cut off before it closed."""
+    text = line.strip()
+    if not text.startswith(("{", "[")):
+        return False
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as exc:
+        if exc.msg.startswith("Unterminated"):
+            return True
+        rest = text[exc.pos :]
+        if not rest:
+            return True
+        if any(literal.startswith(rest) for literal in _JSON_LITERALS):
+            return True
+        return bool(_JSON_NUMBER_PREFIX.fullmatch(rest) and not _JSON_NUMBER.fullmatch(rest))
+    except (ValueError, RecursionError):
+        return False
+    return False
+
+
 def _looks_like_opencode_jsonl(lines: Sequence[str]) -> bool:
     """Return ``True`` if sampled JSONL lines are OpenCode records."""
     matched = False
     last = len(lines) - 1
     for idx, line in enumerate(lines):
-        obj = load_json(line.strip())
+        stripped = line.strip()
+        obj = load_json(stripped)
         if obj is None:
-            # Detection sampling can cut the final NDJSON line.
-            return matched and idx == last
+            # A cut sample may end mid-object. A complete junk line is not truncation.
+            return matched and idx == last and _cut_json_line(stripped)
         if not isinstance(obj, dict) or not _is_opencode_record(obj):
             return False
         if is_opencode_export(obj) or _is_run_json(obj):
