@@ -56,7 +56,7 @@ NO_MODEL: Model = ("", "", "")
 _BACKGROUND_TOOLS = frozenset(
     {"execute", "generate_image", "generate_video", "experimental_image_generate"}
 )
-_FORK_COPY_ID = re.compile(r"^msg_.+_\d+$")
+_FORK_COPY_ID = re.compile(r"^msg_[0-9A-Za-z]{20,}_\d+$")
 
 
 def _detached_task(tool: str, meta: Mapping[str, Any], canon: Mapping[str, Any] | None) -> str:

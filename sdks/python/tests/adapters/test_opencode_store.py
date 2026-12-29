@@ -450,24 +450,51 @@ def _write_storage_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+_V1165_SESSION_KEYS = frozenset(
+    {
+        "id",
+        "slug",
+        "projectID",
+        "directory",
+        "parentID",
+        "summary",
+        "share",
+        "title",
+        "version",
+        "time",
+        "permission",
+        "revert",
+    }
+)
+
+
 def _write_constructed_folder_tree(
     root: Path, export_name: str, *, project_id: str | None = None
 ) -> Path:
+    """Project a V1 export onto OpenCode v1.1.65 ``storage/`` JSON records."""
     export = load_export(export_name)
-    info = dict(export["info"])
-    pid = project_id or info["projectID"]
+    raw_info = export["info"]
+    pid = project_id or raw_info["projectID"]
+    info = {k: v for k, v in raw_info.items() if k in _V1165_SESSION_KEYS}
     info["projectID"] = pid
     storage = root / "storage"
     _write_storage_json(storage / "session" / pid / f"{info['id']}.json", info)
     _write_storage_json(
         storage / "project" / f"{pid}.json",
-        {"id": pid, "worktree": info.get("directory", ""), "time": info["time"]},
+        {"id": pid, "worktree": info.get("directory", ""), "time": info["time"], "sandboxes": []},
     )
     for message in export["messages"]:
-        msg = message["info"]
+        msg = dict(message["info"])
+        if msg.get("role") == "user" and isinstance(msg.get("model"), dict):
+            msg["model"] = {k: v for k, v in msg["model"].items() if k in ("providerID", "modelID")}
         _write_storage_json(storage / "message" / info["id"] / f"{msg['id']}.json", msg)
         for part in message["parts"]:
-            _write_storage_json(storage / "part" / msg["id"] / f"{part['id']}.json", part)
+            stored = {
+                k: v
+                for k, v in part.items()
+                if not (part.get("type") == "file" and k == "synthetic")
+            }
+            _write_storage_json(storage / "part" / msg["id"] / f"{part['id']}.json", stored)
     return storage
 
 
@@ -480,6 +507,10 @@ def test_constructed_folder_tree_matches_v1_export(tmp_path: Path) -> None:
     assert traj["id"] == export_traj["id"]
     assert [s.get("source") for s in steps] == [s.get("source") for s in export_steps]
     session_path = storage / "session" / info["projectID"] / f"{info['id']}.json"
+    stored_session = json.loads(session_path.read_text(encoding="utf-8"))
+    assert not {"path", "agent", "model", "cost", "tokens", "workspaceID", "metadata"} & set(
+        stored_session
+    )
     with adapters.open_store("opencode", location=session_path) as store:
         (ref,) = store.discover()
         assert ref.session_id == export_traj["id"]
@@ -544,14 +575,16 @@ def test_folder_safety_and_migrated_suppression(tmp_path: Path) -> None:
         )
 
 
-def test_folder_edge_cases_and_overwrite_guard(tmp_path: Path) -> None:
+def test_folder_edge_cases_and_overwrite_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     root = tmp_path / "data"
     storage = _write_constructed_folder_tree(root, "v1_legacy", project_id="proj_old")
     info = load_export("v1_legacy")["info"]
     sid = info["id"]
     # Duplicate session_id across project dirs loads newest ref.path.
     newer = {
-        **info,
+        **{k: v for k, v in info.items() if k in _V1165_SESSION_KEYS},
         "projectID": "proj_new",
         "title": "Newer Title",
         "time": {**info["time"], "updated": info["time"]["updated"] + 5000},
@@ -570,8 +603,19 @@ def test_folder_edge_cases_and_overwrite_guard(tmp_path: Path) -> None:
         assert traj["title"] == "Newer Title"
         assert traj["extensions"]["ai.opencode"]["share_url"] == "https://share.example/s"
         msg_file = next(p for p in ref.backing_files if p.parent.parent.name == "message")
+        part_file = next(p for p in ref.backing_files if p.parent.parent.name == "part")
+        before_part = part_file.read_bytes()
         with pytest.raises(ValueError, match="Refusing to overwrite"):
             store.convert(ref, msg_file)
+        with pytest.raises(ValueError, match="Refusing to overwrite"):
+            adapters.convert(ref.path, part_file, from_format="opencode")
+        assert main(["convert", str(ref.path), "--from", "opencode", "-o", str(part_file)]) != 0
+        assert (
+            main(["convert", str(ref.path), "--from", "opencode", "--events-out", str(part_file)])
+            != 0
+        )
+        assert capsys.readouterr().err.lower().count("refusing to overwrite") == 2
+        assert part_file.read_bytes() == before_part
 
 
 def test_sqlite_null_fork_boundary_suffix_and_no_rediscover(

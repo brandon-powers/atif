@@ -34,7 +34,11 @@ from atif.adapters.protocol import (
 )
 from atif.adapters.streams import write_event_stream
 
-from .folder import find_folder_sessions, load_folder_session_from_path
+from .folder import (
+    find_folder_sessions,
+    load_folder_session_from_path,
+    source_files_for_session_path,
+)
 from .norm import looks_like_opencode
 from .parser import iter_opencode_stream_payloads
 from .store import (
@@ -80,6 +84,10 @@ class OpenCodeAdapter:
     def detect(self, sample: bytes, *, filename: str | None = None) -> bool:
         """Return ``True`` if ``sample`` looks like an OpenCode export, run log, or session JSON."""
         return looks_like_opencode(sample, filename=filename)
+
+    def source_files_for_path(self, path: PathLike) -> tuple[Path, ...]:
+        """Return every backing storage file read when converting ``path`` directly."""
+        return source_files_for_session_path(Path(path).expanduser())
 
     def iter_events(
         self, stream: BinaryIO, *, options: ConvertOptions | None = None

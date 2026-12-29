@@ -734,6 +734,18 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         resolved_from = str(detected)
         print(f"detected format: {resolved_from} ({src_path.name})", file=sys.stderr)
 
+    if (out_file is not None or events_out is not None) and not parse_format_spec(
+        resolved_from, canonicalize_atif=True
+    ).is_atif:
+        with suppress(LookupError, UnsupportedFormatError):
+            importer = adapters.get_importer(resolved_from)
+            if callable(get_sources := getattr(importer, "source_files_for_path", None)):
+                for backing in get_sources(src_path):
+                    if out_file is not None:
+                        _check_not_same_file(out_file, backing)
+                    if events_out is not None:
+                        _check_not_same_file(events_out, backing)
+
     if to_spec.is_atif_v1:
         v1_findings = []
         doc = adapters.load(

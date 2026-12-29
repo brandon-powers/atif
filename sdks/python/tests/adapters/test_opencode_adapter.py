@@ -813,6 +813,14 @@ def test_fork_boundary_and_unattributed_cost_exclude_copied_prefix(tmp_path: Pat
     assert "original_trajectory_id" not in native
     assert traj["extensions"]["ai.opencode"]["unattributed_cost_usd"] == pytest.approx(0.08)
 
+    # Without fork.boundary, ULID-suffixed copies still match while short msg_native_2 stays native.
+    del data["info"]["fork"]["boundary"]
+    traj2, steps2 = convert(data, tmp_path)
+    assert steps2[0].get("original_trajectory_reason") == "fork"
+    native2 = next(s for s in steps2 if "native" in texts(s))
+    assert "original_trajectory_id" not in native2
+    assert traj2["extensions"]["ai.opencode"]["unattributed_cost_usd"] == pytest.approx(0.08)
+
 
 def test_run_message_ignores_non_text_and_unicode_digit_and_pulls_start_earlier(
     tmp_path: Path,

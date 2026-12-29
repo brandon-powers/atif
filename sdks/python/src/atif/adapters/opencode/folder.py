@@ -174,6 +174,32 @@ def _root_id(root: Path, session_id: str, first_parent: str) -> str:
     return root_session_id(session_id, parent_of)
 
 
+def _collect_session_files(
+    root: Path,
+    session_path: Path,
+    *,
+    messages: Sequence[Path] | None = None,
+) -> tuple[Path, ...]:
+    session_id = session_path.stem
+    msg_files = _json_files(root / _MESSAGE / session_id) if messages is None else messages
+    files: list[Path] = [session_path]
+    for message in msg_files:
+        files.append(message)
+        files.extend(_json_files(root / _PART / message.stem))
+    for subdir in ("session_share", "share"):
+        if _is_reg(sidecar := root / subdir / f"{session_id}.json"):
+            files.append(sidecar)
+    return tuple(files)
+
+
+def source_files_for_session_path(path: Path) -> tuple[Path, ...]:
+    """Return every storage file read when loading ``path`` as a folder session."""
+    session = session_file_for(path)
+    if session is None:
+        return ()
+    return _collect_session_files(session.parent.parent.parent, session)
+
+
 def _ref(agent: str, root: Path, session_path: Path) -> SessionRef | None:
     info = _read_json(session_path)
     if info is None:
@@ -182,13 +208,7 @@ def _ref(agent: str, root: Path, session_path: Path) -> SessionRef | None:
     messages = _json_files(root / _MESSAGE / session_id)
     if not messages:
         return None
-    files = [session_path]
-    for message in messages:
-        files.append(message)
-        files.extend(_json_files(root / _PART / message.stem))
-    for subdir in ("session_share", "share"):
-        if _is_reg(sidecar := root / subdir / f"{session_id}.json"):
-            files.append(sidecar)
+    files = _collect_session_files(root, session_path, messages=messages)
     size = 0
     newest_ns = 0
     session_st: os.stat_result | None = None
@@ -215,7 +235,7 @@ def _ref(agent: str, root: Path, session_path: Path) -> SessionRef | None:
         size=size,
         path=session_path,
         extra={"schema": "folder", "storage": str(root)},
-        backing_files=tuple(files),
+        backing_files=files[1:],
     )
 
 
@@ -270,4 +290,5 @@ __all__ = [
     "load_folder_session",
     "load_folder_session_from_path",
     "session_file_for",
+    "source_files_for_session_path",
 ]

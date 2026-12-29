@@ -34,7 +34,7 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
 
 <Note>
-  **OpenCode (`opencode`):** Convert portable `opencode session export` (v2), `opencode export` (v1), and `opencode run --format json` files with `atif convert`, or sync local databases and JSON trees with `atif sync --from opencode --in <db|storage/>`. Default discovery reads `opencode.db` and `opencode-*.db` from `$XDG_DATA_HOME/opencode` (replacing `~/.local/share/opencode` when absolute), honors `$OPENCODE_DB` (resolved relative to the data dir; `:memory:` is ignored), and supports v0.6.0+ pre-1.2 `storage/` trees (the pre-0.6.0 slug layout is unsupported). SQLite stores open read-only with `mode=ro` (which may create empty `-wal`/`-shm` sidecars) and fall back to `immutable=1` on read-only filesystems with a warning if a non-empty `-wal` exists.
+  **OpenCode (`opencode`):** Convert portable `opencode session export` (v2), `opencode export` (v1), and `opencode run --format json` files with `atif convert`, or sync SQLite databases and pre-1.2 `storage/` trees with `atif sync --from opencode --in <db|storage/>`. See the [OpenCode Adapter guide](/guides/opencode) for the version compatibility matrix, store precedence (`$XDG_DATA_HOME`, `$OPENCODE_DB`, `opencode-*.db`), and read-only SQLite behavior.
 </Note>
 
 <Note>
