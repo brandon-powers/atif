@@ -18,583 +18,834 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from atif import adapters
+from atif.adapters._common._helpers import parse_iso_time
+from atif.adapters.opencode.translator import translate_opencode_to_atif_events
 
-from .helpers_opencode import _assert_valid_doc, _assert_valid_events
+from .helpers_opencode import (
+    _T0,
+    _T_ALT,
+    _T_V1,
+    FIXTURES,
+    _assert_valid_doc,
+    _assert_valid_events,
+    _msg,
+    _rj_stream,
+    _rje,
+    _tm,
+    _v2,
+)
+
+_OC_FIXTURES = FIXTURES / "opencode"
+
+
+def _load(raw: bytes | str) -> Any:
+    return adapters.load_bytes(raw, from_format="opencode")
+
+
+def _mod(mid: str = "m1", pid: str = "p1", var: str = "") -> dict[str, str]:
+    return {"id": mid, **({"providerID": pid} if pid else {}), **({"variant": var} if var else {})}
+
+
+def _txt(text: str) -> dict[str, str]:
+    return {"type": "text", "text": text}
+
+
+def _err(etype: str, msg: str = "err") -> dict[str, str]:
+    return {"type": etype, "message": msg}
+
+
+def _asst(
+    mid: str, content: list[dict[str, Any]], t: int | None = None, end: int | None = None, **kw: Any
+) -> dict[str, Any]:
+    return _msg(mid, "assistant", t, end, content=content, **kw)
+
+
+def _v1(
+    sid: str, msgs: list[dict[str, Any]], *, directory: str = "/repo", time: Any = None
+) -> bytes:
+    hdr = {"id": sid, "directory": directory, "time": time or {"created": _T0}}
+    return json.dumps({"info": hdr, "messages": msgs}).encode()
+
+
+def _v1_msg(
+    mid: str,
+    role: str,
+    parts: list[dict[str, Any]],
+    t: int = _T0,
+    end: int | None = None,
+    **kw: Any,
+) -> dict[str, Any]:
+    tm = kw.pop("time", None)
+    return {
+        "info": {"id": mid, "role": role, "time": _tm(t, end) if tm is None else tm, **kw},
+        "parts": parts,
+    }
 
 
 def test_v1_export_and_run_json_streams(tmp_path: Path) -> None:
     """V1 export JSON and ``opencode run --format json`` NDJSON detect and validate strictly."""
-    v1_export = {
-        "info": {
-            "id": "ses_v1_exp",
-            "projectID": "proj_v1",
-            "directory": "/workspace/v1",
-            "title": "V1 export test",
-            "version": "1.19.6",
-            "time": {"created": 1761818400000, "updated": 1761818410000},
-        },
-        "messages": [
-            {
-                "info": {
-                    "id": "msg_u1",
-                    "sessionID": "ses_v1_exp",
-                    "role": "user",
-                    "time": {"created": 1761818400000},
-                },
-                "parts": [{"id": "prt_1", "type": "text", "text": "Edit config.toml"}],
-            },
-            {
-                "info": {
-                    "id": "msg_a1",
-                    "sessionID": "ses_v1_exp",
-                    "role": "assistant",
-                    "modelID": "claude-sonnet-4-5",
-                    "providerID": "anthropic",
-                    "agent": "build",
-                    "path": {"cwd": "/workspace/v1", "root": "/workspace/v1"},
-                    "time": {"created": 1761818401000, "completed": 1761818409000},
-                },
-                "parts": [
-                    {"id": "prt_2", "type": "step-start"},
-                    {
-                        "id": "prt_3",
-                        "type": "tool",
-                        "callID": "call_1",
-                        "tool": "edit",
-                        "state": {
-                            "status": "error",
-                            "input": {
-                                "filePath": "/workspace/v1/config.toml",
-                                "oldString": "a = 1",
-                                "newString": "a = 2",
-                            },
-                            "error": "The user rejected permission to edit config.toml",
-                            "time": {"start": 1761818402000, "end": 1761818403000},
-                        },
-                    },
-                    {
-                        "id": "prt_4",
-                        "type": "step-finish",
-                        "reason": "tool-calls",
-                        "cost": 0.001,
-                        "tokens": {
-                            "input": 80,
-                            "output": 20,
-                            "reasoning": 0,
-                            "cache": {"read": 10, "write": 0},
-                        },
-                    },
-                    {"id": "prt_5", "type": "compaction", "auto": True},
-                    {"id": "prt_6", "type": "step-start"},
-                    {"id": "prt_7", "type": "text", "text": "Skipped editing config.toml."},
-                    {
-                        "id": "prt_8",
-                        "type": "step-finish",
-                        "reason": "stop",
-                        "cost": 0.0005,
-                        "tokens": {
-                            "input": 60,
-                            "output": 10,
-                            "reasoning": 0,
-                            "cache": {"read": 0, "write": 0},
-                        },
-                    },
-                ],
-            },
-        ],
-    }
-    raw_v1 = json.dumps(v1_export).encode("utf-8")
-    assert adapters.detect_adapter_bytes(raw_v1) == "opencode"
-    v1_events = list(adapters.iter_events_bytes(raw_v1))
-    _assert_valid_events(tmp_path, v1_events, "v1_export")
-    v1_doc = adapters.load_bytes(raw_v1)
-    _assert_valid_doc(tmp_path, v1_doc, "v1_export")
+    docs: dict[str, Any] = {}
+    for stem in ("v1_export", "run_json"):
+        raw = (_OC_FIXTURES / f"{stem}.jsonl").read_bytes()
+        assert adapters.detect_adapter_bytes(raw) == "opencode"
+        _assert_valid_events(tmp_path, list(adapters.iter_events_bytes(raw)), stem)
+        docs[stem] = adapters.load_bytes(raw)
+        _assert_valid_doc(tmp_path, docs[stem], stem)
 
-    steps = v1_doc.trajectories[0].steps
-    # user, agent(turn 1 with denied edit), system(compaction), agent(turn 2)
-    assert [s.source for s in steps] == ["user", "agent", "system", "agent"]
-    denied_act = steps[1].actions[0]
-    assert denied_act.errored is True
-    assert denied_act.approval is not None
-    assert denied_act.approval.decision == "rejected"
-    assert steps[2].compaction is not None
-    assert steps[2].compaction.trigger == "limit"
+    v1_steps = docs["v1_export"].trajectories[0].steps
+    assert [s.source for s in v1_steps] == ["user", "agent", "system", "agent"]
+    denied = v1_steps[1].actions[0]
+    assert denied.errored is True
+    assert denied.approval is not None and denied.approval.decision == "rejected"
+    assert v1_steps[2].compaction is not None and v1_steps[2].compaction.trigger == "limit"
 
-    # `opencode run --format json` NDJSON stream
-    run_jsonl = "\n".join(
-        json.dumps(line)
-        for line in (
-            {
-                "type": "step_start",
-                "timestamp": 1761818400000,
-                "sessionID": "ses_run_001",
-                "part": {
-                    "id": "p1",
-                    "sessionID": "ses_run_001",
-                    "messageID": "msg_1",
-                    "type": "step-start",
-                },
-            },
-            {
-                "type": "reasoning",
-                "timestamp": 1761818401000,
-                "sessionID": "ses_run_001",
-                "part": {
-                    "id": "p2",
-                    "sessionID": "ses_run_001",
-                    "messageID": "msg_1",
-                    "type": "reasoning",
-                    "text": "Run ls.",
-                },
-            },
-            {
-                "type": "tool_use",
-                "timestamp": 1761818402000,
-                "sessionID": "ses_run_001",
-                "part": {
-                    "partID": "p3",
-                    "sessionID": "ses_run_001",
-                    "messageID": "msg_1",
-                    "type": "tool",
-                    "id": "call_ls",
-                    "tool": "shell",
-                    "state": {
-                        "status": "completed",
-                        "input": {"command": "ls"},
-                        "output": "README.md\n",
-                        "metadata": {"exit": 0},
-                        "time": {"start": 1761818401500, "end": 1761818402000},
-                    },
-                },
-            },
-            {
-                "type": "text",
-                "timestamp": 1761818403000,
-                "sessionID": "ses_run_001",
-                "part": {
-                    "id": "p4",
-                    "sessionID": "ses_run_001",
-                    "messageID": "msg_1",
-                    "type": "text",
-                    "text": "Found README.md.",
-                },
-            },
-            {
-                "type": "step_finish",
-                "timestamp": 1761818403500,
-                "sessionID": "ses_run_001",
-                "part": {
-                    "id": "p5",
-                    "sessionID": "ses_run_001",
-                    "messageID": "msg_1",
-                    "type": "step-finish",
-                    "reason": "stop",
-                    "cost": 0.0003,
-                    "tokens": {
-                        "input": 50,
-                        "output": 10,
-                        "reasoning": 5,
-                        "cache": {"read": 0, "write": 0},
-                    },
-                },
-            },
-        )
-    )
-    assert adapters.detect_adapter_bytes(run_jsonl) == "opencode"
-    run_events = list(adapters.iter_events_bytes(run_jsonl))
-    _assert_valid_events(tmp_path, run_events, "run_json")
-    run_doc = adapters.load_bytes(run_jsonl)
-    _assert_valid_doc(tmp_path, run_doc, "run_json")
-    assert run_doc.trajectories[0].trajectory.agent.name == "opencode"
-    assert len(run_doc.trajectories[0].steps) == 1
-    assert run_doc.trajectories[0].steps[0].actions[0].canonical is not None
-    assert run_doc.trajectories[0].steps[0].actions[0].canonical.type == "shell_command"
+    run_traj = docs["run_json"].trajectories[0]
+    assert run_traj.trajectory.agent.name == "opencode" and len(run_traj.steps) == 1
+    canon = run_traj.steps[0].actions[0].canonical
+    assert canon is not None and canon.type == "shell_command"
 
 
 def test_v2_special_messages_compaction_shell_and_switches(tmp_path: Path) -> None:
-    """V2 compaction, user shell escapes, synthetic/skill messages, and switches convert cleanly."""
-    payload = {
-        "info": {
-            "id": "ses_special_001",
-            "projectID": "proj_s",
-            "location": {"directory": "/workspace/a"},
-            "time": {"created": 1761818400000, "updated": 1761818410000},
-        },
-        "messages": [
-            {"id": "m1", "type": "user", "text": "Start", "time": {"created": 1761818400000}},
-            {
-                "id": "m2",
-                "type": "shell",
-                "shellID": "sh_1",
-                "command": "uname -s",
-                "status": "completed",
-                "exit": 0,
-                "output": "Linux\n",
-                "time": {"created": 1761818401000, "completed": 1761818402000},
-            },
-            {
-                "id": "m3",
-                "type": "compaction",
-                "status": "completed",
-                "reason": "manual",
-                "summary": "Compacted earlier context.",
-                "cost": 0.0002,
-                "tokens": {
-                    "input": 40,
-                    "output": 10,
-                    "reasoning": 0,
-                    "cache": {"read": 0, "write": 0},
-                },
-                "time": {"created": 1761818403000},
-            },
-            {
-                "id": "m4",
-                "type": "model-switched",
-                "model": {"id": "gemini-4-neon", "providerID": "google"},
-                "time": {"created": 1761818404000},
-            },
-            {
-                "id": "m5",
-                "type": "assistant",
-                "agent": "build",
-                "model": {"id": "gemini-4-neon", "providerID": "google"},
-                "content": [{"type": "text", "text": "Aborted halfway."}],
-                "error": {"type": "aborted", "message": "Step interrupted"},
-                "time": {"created": 1761818405000, "completed": 1761818406000},
-            },
-            {
-                "id": "m6",
-                "type": "idle",
-                "outcome": "interrupted",
-                "time": {"created": 1761818406000},
-            },
-        ],
-    }
-    doc = adapters.load_bytes(json.dumps(payload), from_format="opencode")
+    """V2 compaction, user shell escapes, and model/outcome switches convert cleanly."""
+    t, gem = _T0, _mod("gemini-2.5-pro", "google")
+    toks = {"input": 40, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    sh = _msg(
+        "m2",
+        "shell",
+        t + 1000,
+        t + 2000,
+        shellID="sh_1",
+        command="uname -s",
+        status="completed",
+        exit=0,
+        output="Linux\n",
+    )
+    comp = _msg(
+        "m3",
+        "compaction",
+        t + 3000,
+        status="completed",
+        reason="manual",
+        summary="Compacted.",
+        cost=0.0002,
+        tokens=toks,
+    )
+    asst = _asst(
+        "m5",
+        [_txt("Aborted.")],
+        t + 5000,
+        t + 6000,
+        agent="build",
+        model=gem,
+        error=_err("aborted", "Step interrupted"),
+    )
+    msgs = [
+        _msg("m1", "user", t, text="Start"),
+        sh,
+        comp,
+        _msg("m4", "model-switched", t + 4000, model=gem),
+        asst,
+        _msg("m6", "idle", t + 6000, outcome="interrupted"),
+    ]
+    raw = _v2(
+        "ses_special_001",
+        msgs,
+        projectID="proj_s",
+        location={"directory": "/workspace/a"},
+        time=_tm(t, t + 10000),
+    )
+    doc = _load(raw)
     _assert_valid_doc(tmp_path, doc, "special_v2")
     traj = doc.trajectories[0]
     assert traj.trajectory.status == "cancelled"
     assert [s.source for s in traj.steps] == ["user", "user", "system", "agent"]
-    assert traj.steps[1].actions[0].canonical is not None
-    assert traj.steps[1].actions[0].canonical.type == "shell_command"
-    assert traj.steps[2].compaction is not None
-    assert traj.steps[2].compaction.trigger == "manual"
+    sh_canon = traj.steps[1].actions[0].canonical
+    assert sh_canon is not None and sh_canon.type == "shell_command"
+    assert traj.steps[2].compaction is not None and traj.steps[2].compaction.trigger == "manual"
     assert traj.steps[3].stop_reason == "cancelled"
+    assert traj.steps[3].model is not None and traj.steps[3].model.name == "gemini-2.5-pro"
+    meta_models = [
+        ev["event"]["trajectory"]["agent"]["model"]["name"]
+        for ev in adapters.iter_events_bytes(raw, from_format="opencode")
+        if "model" in ev["event"].get("trajectory", {}).get("agent", {})
+    ]
+    assert "gemini-2.5-pro" in meta_models
 
 
 def test_translator_edge_cases_and_switches(tmp_path: Path) -> None:
     """Covers fork.boundary str, status derivation, model switch, shell, compaction, run-json."""
-    # V2: string fork.boundary, info.outcome preserved, variant backfill & model-switch clear,
-    # shell timeout/killed/running/exited, compaction failed/running, redacted reasoning signature.
-    v2_doc = {
-        "info": {
-            "id": "ses_reg_v2",
-            "projectID": "proj_r",
-            "outcome": "failed",
-            "fork": {"sessionID": "ses_parent_01", "boundary": "msg_b1"},
-            "model": {"id": "claude-4", "providerID": "anthropic"},
-            "time": {"created": 1730282400000},
-        },
-        "messages": [
-            {
-                "id": "msg_1",
-                "type": "assistant",
-                "model": {"id": "claude-4", "providerID": "anthropic", "variant": "high"},
-                "time": {"created": 1730282401000, "completed": 1730282405000},
-                "finish": "tool-calls",
-                "cost": 0.002,
-                "tokens": {"input": 10, "output": 5},
-                "content": [
-                    {"type": "reasoning", "text": "", "signature": "sig_redacted_1"},
-                    {
-                        "type": "tool",
-                        "callID": "wf_1",
-                        "tool": "webfetch",
-                        "state": {
-                            "status": "completed",
-                            "input": {"url": "https://example.com"},
-                            "metadata": {"code": 200, "status": 200},
-                            "output": "ok",
-                            "time": {"start": 1730282401000},
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "msg_sh_to",
-                "type": "shell",
-                "command": "sleep 99",
-                "status": "timeout",
-                "time": {"created": 1730282406000},
-            },
-            {
-                "id": "msg_sh_run",
-                "type": "shell",
-                "command": "tail -f log",
-                "status": "running",
-                "time": {"created": 1730282407000},
-            },
-            {
-                "id": "msg_sh_ex",
-                "type": "shell",
-                "command": "echo hi",
-                "status": "exited",
-                "time": {"created": 1730282408000},
-            },
-            {
-                "id": "msg_comp_run",
-                "type": "compaction",
-                "status": "running",
-                "time": {"created": 1730282409000},
-            },
-            {
-                "id": "msg_comp_fail",
-                "type": "compaction",
-                "status": "failed",
-                "reason": "auto",
-                "error": {"type": "error", "message": "compaction failed"},
-                "time": {"created": 1730282410000},
-            },
-            {
-                "id": "msg_2",
-                "type": "assistant",
-                "model": {"id": "gpt-5"},
-                "time": {"created": 1730282411000, "completed": 1730282412000},
-                "finish": "stop",
-                "cost": 0.0,
-                "tokens": {"input": 20, "output": 10},
-                "content": [{"type": "text", "text": "done"}],
-            },
-        ],
+    t = _T_ALT
+    wf_st = {
+        "status": "completed",
+        "input": {"url": "https://example.com"},
+        "metadata": {"code": 200, "status": 200},
+        "output": "ok",
+        "time": {"start": t + 1000},
     }
-    doc = adapters.load_bytes(json.dumps(v2_doc), from_format="opencode")
+    wf_tool = {"type": "tool", "callID": "wf_1", "tool": "webfetch", "state": wf_st}
+    a1_c = [{"type": "reasoning", "text": "", "signature": "sig_redacted_1"}, wf_tool]
+    m1 = _asst(
+        "msg_1",
+        a1_c,
+        t + 1000,
+        t + 5000,
+        model=_mod("claude-4", "anthropic", "high"),
+        finish="tool-calls",
+        cost=0.002,
+        tokens={"input": 10, "output": 5},
+    )
+    m2 = _asst(
+        "msg_2",
+        [_txt("done")],
+        t + 11000,
+        t + 12000,
+        model=_mod("gpt-5", ""),
+        finish="stop",
+        cost=0.0,
+        tokens={"input": 20, "output": 10},
+    )
+    cf = _msg(
+        "msg_comp_fail",
+        "compaction",
+        t + 10000,
+        status="failed",
+        reason="auto",
+        error=_err("error", "compaction failed"),
+    )
+    msgs = [
+        m1,
+        _msg("msg_sh_to", "shell", t + 6000, command="sleep 99", status="timeout"),
+        _msg("msg_sh_run", "shell", t + 7000, command="tail -f log", status="running"),
+        _msg("msg_sh_ex", "shell", t + 8000, command="echo hi", status="exited"),
+        _msg("msg_comp_run", "compaction", t + 9000, status="running"),
+        cf,
+        m2,
+    ]
+    v2_raw = _v2(
+        "ses_reg_v2",
+        msgs,
+        t0=t,
+        projectID="proj_r",
+        outcome="failed",
+        fork={"sessionID": "ses_parent_01", "boundary": "msg_b1"},
+        model=_mod("claude-4", "anthropic"),
+    )
+    doc = _load(v2_raw.decode())
     _assert_valid_doc(tmp_path, doc, "v2_reg")
-    t = doc.trajectories[0]
-    assert t.trajectory.extensions is not None
-    assert t.trajectory.extensions["ai.opencode"]["fork_boundary"] == "msg_b1"
-    # Explicit info.outcome="failed" is NOT wiped by intermediate or final non-errored steps.
-    assert t.trajectory.status == "failed"
-    # cost=0.0 preserved so total_cost_usd rolls up cleanly (0.002 + 0.0).
-    fm = t.trajectory.final_metrics
+    tr = doc.trajectories[0]
+    assert tr.trajectory.extensions is not None
+    assert tr.trajectory.extensions["ai.opencode"]["fork_boundary"] == "msg_b1"
+    assert tr.trajectory.status == "failed"
+    fm = tr.trajectory.final_metrics
     assert fm is not None and fm.total_cost_usd == pytest.approx(0.002)
-    # Redacted reasoning signature preserved; webfetch metadata.code=200 NOT errored;
-    # step end_time preserved even though tool lacks time.end.
-    step1 = t.steps[0]
+    step1 = tr.steps[0]
     assert step1.content[0].reasoning is not None
     assert step1.content[0].reasoning.signature == "sig_redacted_1"
-    assert step1.actions[0].errored is False
-    assert step1.end_time == "2024-10-30T10:00:05Z"
-    # Shell timeout errored=True; running has errored=None; exited w/o exit has errored=None.
-    sh_steps = [s for s in t.steps if s.source == "user" and s.actions]
-    assert sh_steps[0].actions[0].errored is True
-    assert sh_steps[0].actions[0].error is not None
-    assert sh_steps[0].actions[0].error.code == "timeout"
-    assert sh_steps[1].actions[0].errored is None
-    assert sh_steps[2].actions[0].errored is None
-    # Compaction running skipped; compaction failed has stop_reason=errored and no replace boundary.
-    comp_steps = [s for s in t.steps if s.compaction is not None]
-    assert len(comp_steps) == 1
-    assert comp_steps[0].stop_reason == "errored"
-    assert comp_steps[0].compaction is not None
-    assert comp_steps[0].compaction.boundary is None
-    # Model switch to gpt-5 clears stale provider & variant on the new step model;
-    # trajectory.agent.model retains last non-null scalar per ATIF Phase 1 _merge_scalars.
-    assert t.trajectory.agent.model is not None
-    assert t.trajectory.agent.model.name == "gpt-5"
-    assert not t.trajectory.agent.model.parameters
-    last_model = t.steps[-1].model
-    assert last_model is not None
-    assert last_model.name == "gpt-5"
-    assert last_model.provider is None
-    assert not last_model.parameters
+    assert step1.actions[0].errored is False and step1.end_time == "2024-10-30T10:00:05Z"
+    sh_steps = [s for s in tr.steps if s.source == "user" and s.actions]
+    sh0 = sh_steps[0].actions[0]
+    assert sh0.errored is True and sh0.error is not None and sh0.error.code == "timeout"
+    assert sh_steps[1].actions[0].errored is None and sh_steps[2].actions[0].errored is None
+    comp_steps = [s for s in tr.steps if s.compaction is not None]
+    assert len(comp_steps) == 1 and comp_steps[0].stop_reason == "errored"
+    assert comp_steps[0].compaction is not None and comp_steps[0].compaction.boundary is None
+    assert tr.trajectory.agent.model is not None and tr.trajectory.agent.model.name == "gpt-5"
+    assert not tr.trajectory.agent.model.parameters
+    last_model = tr.steps[-1].model
+    assert last_model is not None and last_model.name == "gpt-5"
+    assert last_model.provider is None and not last_model.parameters
 
     # Status omitted when finish="length" so Phase 3 derives (not forced "completed").
-    len_doc = {
-        "info": {"id": "ses_len_1", "projectID": "p", "time": {"created": 1730282400000}},
-        "messages": [
-            {
-                "id": "msg_l1",
-                "type": "assistant",
-                "finish": "length",
-                "time": {"created": 1730282401000, "completed": 1730282402000},
-                "content": [{"type": "text", "text": "truncated"}],
-            }
-        ],
-    }
-    len_events = list(adapters.iter_events_bytes(json.dumps(len_doc), from_format="opencode"))
+    len_msg = _asst("msg_l1", [_txt("trunc")], t + 1000, t + 2000, finish="length")
+    len_raw = _v2("ses_len_1", [len_msg], t0=t, projectID="p")
+    len_evs = list(adapters.iter_events_bytes(len_raw.decode(), from_format="opencode"))
     assert not any(
         "status" in ev.get("event", {}).get("trajectory", {})
-        for ev in len_events
+        for ev in len_evs
         if ev.get("event", {}).get("event_id", "").startswith("oc-end")
     )
 
     # run --format json double-nested state.metadata.metadata + state.metadata.content + abort.
-    run_lines = [
-        {
-            "type": "step_start",
-            "timestamp": 1730282400000,
-            "sessionID": "ses_run_reg",
-            "part": {"type": "step-start", "sessionID": "ses_run_reg", "messageID": "m1"},
-        },
-        {
-            "type": "tool_use",
-            "timestamp": 1730282401000,
-            "sessionID": "ses_run_reg",
-            "part": {
-                "type": "tool",
-                "sessionID": "ses_run_reg",
-                "messageID": "m1",
-                "callID": "c1",
-                "tool": "shell",
-                "state": {
-                    "status": "completed",
-                    "input": {"command": "exit 3"},
-                    "metadata": {
-                        "metadata": {"exit": 3, "truncated": False},
-                        "content": [{"type": "text", "text": "boom"}],
-                    },
-                    "time": {"start": 1730282401000, "end": 1730282402000},
-                },
-            },
-        },
-        {
-            "type": "error",
-            "timestamp": 1730282403000,
-            "sessionID": "ses_run_reg",
-            "error": {"type": "aborted", "message": "User interrupted"},
-        },
-    ]
-    run_raw = "\n".join(json.dumps(x) for x in run_lines) + "\n"
-    run_doc = adapters.load_bytes(run_raw, from_format="opencode")
+    run_meta = {"metadata": {"exit": 3, "truncated": False}, "content": [_txt("boom")]}
+    run_st = {
+        "status": "completed",
+        "input": {"command": "exit 3"},
+        "metadata": run_meta,
+        "time": {"start": t + 1000, "end": t + 2000},
+    }
+    run_raw = _rj_stream(
+        _rje("step_start", "ses_run_reg", t, "m1"),
+        _rje(
+            "tool_use",
+            "ses_run_reg",
+            t + 1000,
+            "m1",
+            {"callID": "c1", "tool": "shell", "state": run_st},
+        ),
+        _rje("error", "ses_run_reg", t + 3000, error=_err("aborted", "User interrupted")),
+    )
+    run_doc = _load(run_raw)
     _assert_valid_doc(tmp_path, run_doc, "run_reg")
     rt = run_doc.trajectories[0]
-    assert rt.steps[0].actions[0].errored is True
-    assert rt.steps[0].actions[0].output[0].text == "boom"
-    assert rt.steps[0].stop_reason == "cancelled"
-    assert rt.trajectory.status == "cancelled"
+    act = rt.steps[0].actions[0]
+    assert act.errored is True and act.output[0].text == "boom"
+    assert rt.steps[0].stop_reason == "cancelled" and rt.trajectory.status == "cancelled"
 
     # V1: deferred compaction follows enclosing turn step; cost not double-counted.
-    v1_doc = {
-        "info": {"id": "ses_v1_reg", "directory": "/repo", "time": {"created": 1730282400000}},
-        "messages": [
-            {
-                "info": {
-                    "id": "msg_u1",
-                    "sessionID": "ses_v1_reg",
-                    "role": "user",
-                    "time": {"created": 1730282400000},
-                },
-                "parts": [
-                    {"type": "text", "text": "hello"},
-                    {"type": "compaction", "auto": True},
-                ],
-            },
-            {
-                "info": {
-                    "id": "msg_a1",
-                    "sessionID": "ses_v1_reg",
-                    "role": "assistant",
-                    "cost": 0.005,
-                    "time": {"created": 1730282401000, "completed": 1730282405000},
-                },
-                "parts": [
-                    {"type": "step-start"},
-                    {"type": "text", "text": "t1"},
-                    {"type": "step-finish", "cost": 0.002, "reason": "tool-calls"},
-                    {"type": "step-start"},
-                    {"type": "text", "text": "t2"},
-                    {"type": "step-finish", "reason": "stop"},
-                ],
-            },
-        ],
-    }
-    v1_loaded = adapters.load_bytes(json.dumps(v1_doc), from_format="opencode")
+    a1_parts = [
+        {"type": "step-start"},
+        _txt("t1"),
+        {"type": "step-finish", "cost": 0.002, "reason": "tool-calls"},
+        {"type": "step-start"},
+        _txt("t2"),
+        {"type": "step-finish", "reason": "stop"},
+    ]
+    v1_u = _v1_msg(
+        "msg_u1",
+        "user",
+        [_txt("hi"), {"type": "compaction", "auto": True}],
+        t,
+        sessionID="ses_v1_reg",
+    )
+    v1_a = _v1_msg(
+        "msg_a1", "assistant", a1_parts, t + 1000, t + 5000, sessionID="ses_v1_reg", cost=0.005
+    )
+    v1_loaded = _load(_v1("ses_v1_reg", [v1_u, v1_a], time={"created": t}).decode())
     _assert_valid_doc(tmp_path, v1_loaded, "v1_reg")
     v1_steps = v1_loaded.trajectories[0].steps
-    assert v1_steps[0].source == "user"
-    assert v1_steps[1].compaction is not None
-    # Turn 1 has cost=0.002; Turn 2 must NOT also pull info.cost=0.005.
-    assert v1_steps[2].metrics is not None
-    assert v1_steps[2].metrics.cost_usd == pytest.approx(0.002)
+    assert v1_steps[0].source == "user" and v1_steps[1].compaction is not None
+    assert v1_steps[2].metrics is not None and v1_steps[2].metrics.cost_usd == pytest.approx(0.002)
     assert v1_steps[3].metrics is None or v1_steps[3].metrics.cost_usd is None
 
 
 def test_subagent_task_detached_and_derived_children(tmp_path: Path) -> None:
     """Detached background subagents set task_detached/task_id; multi-session derives children."""
-    parent = {
-        "info": {"id": "ses_parent_bg", "version": "2.6.7", "time": {"created": 1761818400000}},
-        "messages": [
-            {
-                "id": "msg_1",
-                "type": "user",
-                "text": "spawn reviewer",
-                "time": {"created": 1761818400000},
-            },
-            {
-                "id": "msg_2",
-                "type": "assistant",
-                "agent": "build",
-                "model": {"id": "mock-coder", "providerID": "localmock"},
-                "content": [
-                    {
-                        "type": "tool",
-                        "id": "call_bg_sub",
-                        "tool": "subagent",
-                        "state": {
-                            "status": "completed",
-                            "input": {"agent": "explore", "prompt": "check tests"},
-                            "output": (
-                                "The subagent is working in the background "
-                                "(sessionID: ses_child_bg). You will receive a result later."
-                            ),
-                            "time": {"start": 1761818400500, "end": 1761818400600},
-                        },
-                    }
-                ],
-                "time": {"created": 1761818400100, "completed": 1761818400700},
-            },
-        ],
-    }
-    child = {
-        "info": {
-            "id": "ses_child_bg",
-            "parentID": "ses_parent_bg",
-            "version": "2.6.7",
-            "agent": "explore",
-            "time": {"created": 1761818401000},
-        },
-        "messages": [
-            {
-                "id": "msg_3",
-                "type": "user",
-                "text": "check tests",
-                "time": {"created": 1761818401000},
-            }
-        ],
-    }
-    raw_multi = (json.dumps(parent) + "\n" + json.dumps(child) + "\n").encode("utf-8")
-    doc = adapters.load_bytes(raw_multi)
+    t = _T0
+
+    def _parent(output: str, metadata: dict[str, Any] | None = None) -> bytes:
+        state: dict[str, Any] = {
+            "status": "completed",
+            "input": {"agent": "explore", "prompt": "check tests"},
+            "output": output,
+            "time": {"start": t + 500, "end": t + 600},
+            **({"metadata": metadata} if metadata else {}),
+        }
+        tool = {"type": "tool", "id": "call_bg_sub", "tool": "subagent", "state": state}
+        a = _asst(
+            "msg_2", [tool], t + 100, t + 700, agent="build", model=_mod("mock-coder", "localmock")
+        )
+        return _v2(
+            "ses_parent_bg", [_msg("msg_1", "user", t, text="spawn reviewer"), a], version="2.6.7"
+        )
+
+    bg_text = (
+        "The subagent is working in the background (sessionID: ses_child_bg). "
+        "You will receive a result later."
+    )
+    u3 = [_msg("msg_3", "user", t + 1000, text="check tests")]
+    child = _v2(
+        "ses_child_bg", u3, t0=t + 1000, parentID="ses_parent_bg", version="2.6.7", agent="explore"
+    )
+    doc = adapters.load_bytes(_parent(bg_text) + b"\n" + child + b"\n")
     _assert_valid_doc(tmp_path, doc, "subagent_detached_multi")
     parent_traj, child_traj = doc.trajectories
     act = parent_traj.steps[1].actions[0]
-    assert act.task_detached is True
-    assert act.task_id == "ses_child_bg"
+    assert act.task_detached is True and act.task_id == "ses_child_bg"
     assert act.canonical is not None and act.canonical.type == "subagent"
     assert parent_traj.trajectory.child_trajectory_ids == ["ses_child_bg"]
     assert child_traj.trajectory.parent_trajectory_id == "ses_parent_bg"
     assert child_traj.trajectory.parent_reason == "subagent"
 
-    # Also verify metadata.status == "running" marks detached launch without wording dependency.
-    parent_meta = json.loads(json.dumps(parent))
-    state = parent_meta["messages"][1]["content"][0]["state"]
-    state["output"] = "launched"
-    state["metadata"] = {"status": "running", "sessionID": "ses_child_meta"}
-    doc_meta = adapters.load_bytes(json.dumps(parent_meta).encode("utf-8"))
-    act_meta = doc_meta.trajectories[0].steps[1].actions[0]
-    assert act_meta.task_detached is True
-    assert act_meta.task_id == "ses_child_meta"
+    # metadata.status == "running" marks detached launch without wording dependency.
+    meta_raw = _parent("launched", {"status": "running", "sessionID": "ses_child_meta"})
+    act_meta = adapters.load_bytes(meta_raw).trajectories[0].steps[1].actions[0]
+    assert act_meta.task_detached is True and act_meta.task_id == "ses_child_meta"
+
+
+def test_translator_status_chronology_and_turn_regressions(tmp_path: Path) -> None:
+    """Covers idle/context_limit, stale errors, chronology clamp, turn splits, and V1/run edges."""
+    t = _T0
+    # 1. V2 context_overflow + idle(failed) keeps status=context_limit & error; fork fallback;
+    # aborted compaction, cancelled shell, empty refused step, missing created chronology clamp.
+    ovf_err = _err("context_overflow", "context length exceeded")
+    ovf_msgs = [
+        _msg("msg_1", "user", t + 1000, text="go"),
+        _asst("msg_2", [], t + 2000, t + 2500, model=_mod(), finish="content_filter"),
+        _msg("msg_3", "shell", t + 3000, t + 3100, command="sleep 10", status="cancelled"),
+        _msg(
+            "msg_4",
+            "compaction",
+            t + 4000,
+            status="aborted",
+            error={"code": "aborted", "message": "aborted"},
+        ),
+        _asst("msg_5", [_txt("partial")], None, t + 1500, model=_mod(), error=ovf_err),
+        _msg("msg_6", "idle", t + 5000, outcome="failed"),
+    ]
+    doc_ovf = adapters.load_bytes(
+        _v2("ses_ovf_01", ovf_msgs, fork={}, fork_session_id="ses_fork_src")
+    )
+    _assert_valid_doc(tmp_path, doc_ovf, "v2_ovf")
+    traj = doc_ovf.trajectories[0]
+    assert traj.trajectory.parent_trajectory_id == "ses_fork_src"
+    assert traj.trajectory.parent_reason == "fork" and traj.trajectory.status == "context_limit"
+    assert traj.trajectory.error is not None and traj.trajectory.error.code == "context_overflow"
+    assert traj.steps[1].source == "agent" and traj.steps[1].stop_reason == "refused"
+    assert traj.steps[2].actions[0].errored is True
+    assert traj.steps[3].compaction is not None and traj.steps[3].stop_reason == "errored"
+
+    # 2. Stale terminal error is cleared by a subsequent user step.
+    stale_msgs = [
+        _asst(
+            "msg_a",
+            [_txt("err")],
+            t + 1000,
+            t + 1500,
+            model=_mod(),
+            error=_err("api_error", "HTTP 500"),
+        ),
+        _msg("msg_u", "user", t + 2000, text="retry please"),
+    ]
+    doc_stale = adapters.load_bytes(_v2("ses_stale_01", stale_msgs))
+    _assert_valid_doc(tmp_path, doc_stale, "v2_stale")
+    assert doc_stale.trajectories[0].trajectory.error is None
+
+    # 3. V1 empty step-finish.tokens falls back to info.tokens; tool-less turns stay separate.
+    v1_parts = [
+        {"type": "step-start"},
+        _txt("first turn"),
+        {"type": "step-start"},
+        _txt("second turn"),
+        {"type": "step-finish", "reason": "stop", "tokens": {}},
+    ]
+    v1_kw = {
+        "sessionID": "ses_v1_edge",
+        "modelID": "m1",
+        "providerID": "p1",
+        "tokens": {"input": 30, "output": 12},
+    }
+    v1_m = _v1_msg("msg_a1", "assistant", v1_parts, t + 1000, t + 3000, **v1_kw)
+    doc_v1 = adapters.load_bytes(_v1("ses_v1_edge", [v1_m], directory="/w"))
+    _assert_valid_doc(tmp_path, doc_v1, "v1_edge")
+    v1_steps = doc_v1.trajectories[0].steps
+    assert len(v1_steps) == 2 and v1_steps[1].metrics is not None
+    assert v1_steps[1].metrics.input_tokens == 30
+
+    # 4. run-json msg_id switch after empty step_start+retry keeps 1 step; error sets stop_reason.
+    sid = "ses_run_edge"
+    run_evs = (
+        _rje("step_start", sid, t, "msg_1"),
+        _rje("retry", sid, t + 100, "msg_1", attempt=2),
+        _rje("text", sid, t + 200, "msg_2", {"text": "recovered"}),
+        _rje("step_finish", sid, t + 300, "msg_2", {"reason": "stop"}),
+        _rje("retry", sid, t + 400, "msg_3", attempt=3),
+        _rje("error", sid, t + 500, error=_err("api_error", "rate limited")),
+        _rje("text", sid, t + 600, "msg_4", {"text": "after error"}),
+        _rje("step_finish", sid, t + 700, "msg_4", {"reason": "stop"}),
+    )
+    doc_run = adapters.load_bytes(_rj_stream(*run_evs))
+    _assert_valid_doc(tmp_path, doc_run, "run_edge")
+    run_steps = doc_run.trajectories[0].steps
+    assert [s.source for s in run_steps] == ["agent", "system", "agent"]
+    assert run_steps[0].metrics is not None and run_steps[0].metrics.response_id == "msg_2"
+    assert run_steps[0].metrics.retry_count is None and run_steps[1].stop_reason == "errored"
+    assert run_steps[2].metrics is not None and run_steps[2].metrics.retry_count is None
+
+
+def test_v1_parts_model_switches_backfill_and_hybrid_retry(tmp_path: Path) -> None:
+    """Covers subtask/patch/retry/file V1 parts, provider/variant switch, backfill, hybrid V2."""
+    t = _T0
+    v1_parts = [
+        {"type": "step-start"},
+        {"type": "retry", "attempt": 2},
+        {"type": "subtask", "id": "s1", "agent": "explore", "prompt": "scan"},
+        _txt("ok"),
+        {"type": "step-finish", "reason": "stop"},
+        {"type": "patch", "hash": "abc", "files": ["a.py"]},
+    ]
+    v1_msgs = [
+        _v1_msg("m_s", "system", []),
+        _v1_msg("m_u", "user", [{"type": "file", "url": "data:image/png;base64,AA=="}], t + 1),
+        _v1_msg("m_a", "assistant", v1_parts, t + 2, t + 9, modelID="m1", providerID="p1"),
+    ]
+    v1_raw = _v1("ses_v1_cov", v1_msgs)
+    _assert_valid_events(tmp_path, translate_opencode_to_atif_events(v1_raw.decode()), "v1_cov_ev")
+    s_v1 = adapters.load_bytes(v1_raw).trajectories[0].steps
+    assert [s.source for s in s_v1] == ["user", "agent"] and s_v1[0].content[0].type == "image"
+    assert s_v1[1].actions[0].canonical and s_v1[1].actions[0].canonical.type == "subagent"
+    assert s_v1[1].metrics and s_v1[1].metrics.retry_count == 2
+    assert s_v1[1].extensions and s_v1[1].extensions["ai.opencode"]["patches"] == [
+        {"hash": "abc", "files": ["a.py"]}
+    ]
+
+    mods = (_mod("m1", "p1", "low"), _mod("m1", "p2"), _mod("m1", "p2", "high"))
+    sw_msgs = [
+        _asst(f"msg_{k}", [_txt("x")], t + k * 2, t + k * 2 + 1, model=m)
+        for k, m in enumerate(mods, 1)
+    ]
+    meta_models = [
+        e["event"]["trajectory"]["agent"]["model"]
+        for e in adapters.iter_events_bytes(_v2("ses_sw", sw_msgs, projectID="p"))
+        if e["event"]["event_id"].startswith("oc-meta-")
+    ]
+    assert meta_models == [
+        {"name": "m1", "provider": "p2", "parameters": {"variant": "low"}},
+        {"name": "m1", "provider": "p2", "parameters": {"variant": "high"}},
+    ]
+
+    bf_tool = {
+        "type": "tool",
+        "id": "c1",
+        "name": "list",
+        "state": {"status": "completed", "input": {"path": "/r"}},
+    }
+    bf_msgs = [_asst("msg_1", [bf_tool], model=_mod()), _msg("msg_2", "user", t, text="late")]
+    bf_evs = translate_opencode_to_atif_events(
+        _v2("ses_bf", bf_msgs, t0=None, projectID="p").decode()
+    )
+    _assert_valid_events(tmp_path, bf_evs, "backfill")
+    ag = next(e for e in bf_evs if e["event"]["event_id"].startswith("oc-agent-"))
+    tl = next(e for e in bf_evs if e["event"]["event_id"].startswith("oc-tool-"))
+    assert ag["event"]["step"]["actions"][0]["start_time"] == "2025-10-30T10:00:00Z"
+    assert tl["event"]["action"]["end_time"] == "2025-10-30T10:00:00Z"
+
+    # Negative msg.retry.attempt falls back to acc.retry_count; hybrid patch/compaction drained.
+    hy_parts = [
+        _txt("done"),
+        {"type": "retry", "attempt": 3},
+        {"type": "patch", "hash": "abc", "files": ["a.py"]},
+        {"type": "compaction", "auto": True},
+    ]
+    hy_m = _asst("a1", hy_parts, t, t + 1000, model=_mod(), retry={"attempt": -1})
+    hy_doc = _load(_v2("ses_hybrid", [hy_m], projectID="p1"))
+    _assert_valid_doc(tmp_path, hy_doc, "hybrid_v2")
+    hy_steps = hy_doc.trajectories[0].steps
+    assert hy_steps[0].metrics is not None and hy_steps[0].metrics.retry_count == 3
+    assert hy_steps[0].extensions is not None and hy_steps[0].extensions["ai.opencode"]["patches"]
+    assert any(s.compaction is not None for s in hy_steps)
+
+
+@pytest.mark.parametrize(
+    ("sid", "idles", "expect_status", "expect_err"),
+    [
+        ("i0", [("failed", "context_overflow")], "context_limit", "context_overflow"),
+        ("i1", [("failed", "api_error")], "failed", "api_error"),
+        ("i2", [(None, "api_error")], "failed", "api_error"),
+        ("ab_idle", [("failed", "MessageAbortedError")], "cancelled", None),
+        ("stale_err", [("failed", "APIError"), ("interrupted", None)], "cancelled", False),
+        ("exp_cancel", [("cancelled", "ContextOverflowError")], "cancelled", None),
+    ],
+)
+def test_v2_idle_outcome_and_error_precedence(
+    sid: str,
+    idles: list[tuple[str | None, str | None]],
+    expect_status: str,
+    expect_err: str | bool | None,
+) -> None:
+    """V2 idle outcome, error classification, and stale-error clearing."""
+    msgs = [_msg("u1", "user", _T0, text="go")] + [
+        _msg(
+            f"i{k}",
+            "idle",
+            _T0 + k * 1000,
+            **({"outcome": oc} if oc else {}),
+            **({"error": _err(et)} if et else {}),
+        )
+        for k, (oc, et) in enumerate(idles, 1)
+    ]
+    traj = _load(_v2(f"ses_{sid}", msgs, projectID="p1")).trajectories[0].trajectory
+    assert traj.status == expect_status
+    if expect_err is False:
+        assert traj.error is None
+    elif isinstance(expect_err, str):
+        assert traj.error is not None and traj.error.code == expect_err
+
+
+def test_v2_empty_assistant_preserves_idle_outcome() -> None:
+    """An empty trailing V2 assistant message preserves a prior idle(interrupted) outcome."""
+    t = _T0
+    msgs = [
+        _asst("a1", [_txt("partial")], t, t + 500, model=_mod(), error=_err("APIError", "boom")),
+        _msg("i1", "idle", t + 600, outcome="interrupted"),
+        _asst("a2", [], t + 700),
+    ]
+    traj = _load(_v2("ses_empty_idle", msgs, projectID="p1")).trajectories[0].trajectory
+    assert traj.status == "cancelled"
+
+
+@pytest.mark.parametrize("with_text", [True, False])
+def test_run_json_error_before_step_finish(tmp_path: Path, with_text: bool) -> None:
+    """run-json error followed by step_finish(reason='error') retains failed status + error."""
+    t, sid = _T0, "ses_rj_err"
+    evs = [_rje("step_start", sid, t, "m1")]
+    if with_text:
+        evs.append(_rje("text", sid, t + 100, "m1", {"text": "hi"}))
+    err_ev = _rje(
+        "error", sid, t + 200, "m1", error={"name": "APIError", "data": {"message": "boom"}}
+    )
+    fin_ev = _rje(
+        "step_finish", sid, t + 300, "m1", {"reason": "error", "tokens": {"input": 1, "output": 1}}
+    )
+    doc = _load(_rj_stream(*evs, err_ev, fin_ev))
+    _assert_valid_doc(tmp_path, doc, f"rj_err_{int(with_text)}")
+    traj = doc.trajectories[0].trajectory
+    assert traj.status == "failed" and traj.error is not None and traj.error.code == "APIError"
+
+
+def test_seeded_fuzz_determinism_and_invariants(tmp_path: Path) -> None:
+    """Seeded fuzz over 60 V1/V2/run-json sessions enforces determinism, ordering, and validity."""
+    rng, t, translated = random.Random(20261228), _T0, 0
+    ch = rng.choice
+    diffs = [
+        "*** Begin Patch\n*** Add File: a.py\n+x\n*** End Patch",
+        "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-o\n+n\n",
+        "",
+    ]
+    errs: list[Any] = [
+        None,
+        _err("api_error", "boom"),
+        _err("context_overflow", "context length exceeded"),
+        _err("aborted", "User aborted"),
+        {"code": "E1", "data": {"message": "x"}},
+        "weird",
+        True,
+        {},
+    ]
+
+    def _rt() -> dict[str, int]:
+        return {
+            k: t + rng.randint(-5000, 5000)
+            for k, p in (("created", 0.3), ("completed", 0.4))
+            if rng.random() > p
+        }
+
+    def _v2_msg(j: int) -> dict[str, Any]:
+        mt, mid = ch(["user", "assistant", "shell", "compaction", "idle"]), f"msg_{j}"
+        if mt == "user":
+            return _msg(mid, "user", text=ch(["", "hi"]), time=_rt())
+        if mt == "shell":
+            return _msg(
+                mid,
+                "shell",
+                command="ls",
+                status=ch(["completed", "failed", "timeout"]),
+                time=_rt(),
+            )
+        if mt == "compaction":
+            return _msg(mid, "compaction", status=ch(["completed", "failed"]), time=_rt())
+        if mt == "idle":
+            return _msg(
+                mid, "idle", outcome=ch(["succeeded", "failed", None]), error=ch(errs), time=_rt()
+            )
+        st = {
+            "status": ch(["completed", "error", "running"]),
+            "input": {"command": "echo", "patchText": ch(diffs)},
+            "error": ch(errs),
+            "time": {"start": t + rng.randint(-2000, 2000), "end": t + rng.randint(-2000, 2000)},
+        }
+        tool = {"type": "tool", "id": f"c{j}", "name": ch(["bash", "patch", "list"]), "state": st}
+        return _msg(
+            mid,
+            "assistant",
+            model=_mod("m1", ch(["p1", "p2"])),
+            content=[_txt(ch(["", "ok"])), tool],
+            tokens=ch([{}, {"input": 5, "output": 2}]),
+            error=ch(errs),
+            time=_rt(),
+        )
+
+    def _rj_ev(sid: str) -> dict[str, Any]:
+        etype = ch(["step_start", "text", "reasoning", "tool_use", "retry", "step_finish", "error"])
+        ts, mid = t + rng.randint(-3000, 3000), f"msg_{rng.randint(0, 2)}"
+        if etype in ("retry", "error"):
+            return _rje(etype, sid, ts, mid, attempt=rng.randint(0, 3), error=ch(errs[:4]))
+        if etype == "tool_use":
+            cid, tool = f"c{rng.randint(0, 3)}", ch(["bash", "read", "list"])
+            st = {
+                "status": ch(["completed", "error"]),
+                "input": {"command": "echo ok"},
+                "output": "ok",
+                "error": ch(errs[:3]),
+            }
+            return _rje(etype, sid, ts, mid, {"id": cid, "tool": tool, "state": st})
+        return _rje(etype, sid, ts, mid, {"text": ch(["", "hi"]), "tokens": {}})
+
+    for i in range(60):
+        mode, sid = i % 3, f"ses_fz_{i}"
+        if mode == 0:
+            it = _rt()
+            raw = _v2(sid, [_v2_msg(j) for j in range(rng.randint(1, 5))], projectID="pf", time=it)
+        elif mode == 1:
+            parts = [
+                {"type": "step-start"},
+                _txt(ch(["", "x"])),
+                {"type": "retry", "attempt": rng.randint(0, 3)},
+                {"type": "step-finish", "reason": ch(["stop", "tool-calls", None]), "tokens": {}},
+            ]
+            msgs = [
+                _v1_msg(
+                    f"msg_{j}",
+                    ch(["user", "assistant", "system"]),
+                    parts,
+                    tokens=ch([{}, {"input": 1, "output": 1}]),
+                    error=ch(errs),
+                    time=_rt(),
+                )
+                for j in range(rng.randint(1, 4))
+            ]
+            raw = _v1(sid, msgs, directory="/w", time=_rt())
+        else:
+            raw = _rj_stream(*(_rj_ev(sid) for _ in range(rng.randint(1, 6))))
+        ev_a = translate_opencode_to_atif_events(raw)
+        assert ev_a == translate_opencode_to_atif_events(raw)
+        if not ev_a:
+            continue
+        _assert_valid_events(tmp_path, ev_a, f"fuzz_{i}")
+        if not any("step" in e["event"] or "action" in e["event"] for e in ev_a):
+            continue
+        translated += 1
+        for traj in _load(raw).trajectories:
+            for step in traj.steps:
+                for item in (step, *step.actions):
+                    if item.start_time and item.end_time:
+                        s_dt, e_dt = parse_iso_time(item.start_time), parse_iso_time(item.end_time)
+                        assert s_dt is not None and e_dt is not None and s_dt <= e_dt
+    assert translated >= 40
+
+
+def test_v1_adjacent_text_separation(tmp_path: Path) -> None:
+    """Adjacent discrete V1 text parts keep a newline separator after consolidation."""
+    msgs = [
+        _v1_msg(
+            "m_u1",
+            "user",
+            [_txt("Error: does-not-exist-model/."), _txt("Reply ok.")],
+            _T_V1,
+            sessionID="ses_txt_sep",
+        ),
+        _v1_msg(
+            "m_a1",
+            "assistant",
+            [
+                _txt("First paragraph."),
+                _txt("Second paragraph."),
+                {"type": "step-finish", "reason": "stop"},
+            ],
+            _T_V1 + 1000,
+            _T_V1 + 2000,
+            sessionID="ses_txt_sep",
+        ),
+    ]
+    doc = _load(_v1("ses_txt_sep", msgs, time={"created": _T_V1}))
+    _assert_valid_doc(tmp_path, doc, "txt_sep")
+    steps = doc.trajectories[0].steps
+    assert steps[0].content[0].text == "Error: does-not-exist-model/.\nReply ok."
+    assert steps[1].content[0].text == "First paragraph.\nSecond paragraph."
+
+
+def test_translator_multiformat_edge_cases(tmp_path: Path) -> None:
+    """Covers interleaved run-json, V2 switches/shell/synthetic/skill, and V1 compaction."""
+    t = _T0
+    interleaved = _rj_stream(
+        _rje("step_start", "ses_a", t, part={"id": "p0"}),
+        _rje("text", "ses_a", t + 500, part={"id": "p1", "text": "t1"}),
+        _rje("step_start", "ses_a", t + 1000, "m2", {"id": "p2"}),
+        _rje("retry", "ses_a", t + 1100, "m2", attempt=2),
+        _rje("text", "ses_a", t + 1200, "m2", {"id": "p3", "text": "t2"}),
+        _rje("background_wait", "ses_a", t + 1300, jobs=["job_1"]),
+        _rje("step_finish", "ses_a", t + 1500, "m2", {"id": "p4", "reason": "stop"}),
+        _rje("error", "ses_b", t + 2000, error=_err("api_error", "boom")),
+    )
+    idoc = adapters.load_bytes(interleaved)
+    _assert_valid_doc(tmp_path, idoc, "interleaved_run")
+    by_id = {tr.trajectory_id: tr for tr in idoc.trajectories}
+    assert len(by_id["ses_a"].steps) == 2
+    assert by_id["ses_a"].steps[1].metrics and by_id["ses_a"].steps[1].metrics.retry_count == 2
+    assert by_id["ses_b"].trajectory.status == "failed"
+
+    syn_meta = {"source": "subagent", "childID": "ses_child", "state": "completed"}
+    v2_msgs = [
+        _msg("msg_1", "user", t, text="go"),
+        _msg("msg_2", "idle", t + 1000, outcome="succeeded"),
+        _msg(
+            "msg_3",
+            "synthetic",
+            t + 1500,
+            text="<background-result/>",
+            description="Child done",
+            metadata=syn_meta,
+        ),
+        _msg(
+            "msg_4", "skill", t + 1600, skill="pytest", name="Pytest Guide", text="Run pytest -q."
+        ),
+        _msg("msg_5", "agent-switched", t + 1700, agent="reviewer"),
+        _msg("msg_6", "location-switched", t + 1800, location={"directory": "/workspace/sub"}),
+        _msg("msg_7", "shell", t + 1900, command="false", status="failed"),
+        _asst(
+            "msg_8",
+            [_txt("oops")],
+            t + 2000,
+            t + 2500,
+            agent="reviewer",
+            model=_mod("mock-m", "mock"),
+            error=_err("provider_error", "HTTP 500"),
+        ),
+    ]
+    v2_bytes = _v2("ses_v2_edges", v2_msgs, version="2.6.7")
+    loaded_v2 = adapters.load_bytes(v2_bytes)
+    _assert_valid_doc(tmp_path, loaded_v2, "v2_edges")
+    t_v2 = loaded_v2.trajectories[0]
+    assert t_v2.trajectory.status == "failed" and t_v2.trajectory.error is not None
+    by_mtype = {
+        s.extensions["ai.opencode"]["message_type"]: s.extensions["ai.opencode"]
+        for s in t_v2.steps
+        if s.extensions and "message_type" in s.extensions.get("ai.opencode", {})
+    }
+    assert by_mtype["synthetic"]["metadata"]["childID"] == "ses_child"
+    assert by_mtype["skill"]["skill_id"] == "pytest"
+    assert next(s for s in t_v2.steps if s.actions).actions[0].errored is True
+    assert t_v2.trajectory.environments is not None
+    assert any(env.cwd == "/workspace/sub" for env in t_v2.trajectory.environments)
+    assert any(
+        ev["event"]["trajectory"]["agent"].get("role") == "reviewer"
+        for ev in adapters.iter_events_bytes(v2_bytes, from_format="opencode")
+        if "trajectory" in ev["event"] and "agent" in ev["event"]["trajectory"]
+    )
+
+    v1_m = _v1_msg(
+        "msg_a_only",
+        "assistant",
+        [
+            {"type": "step-start"},
+            _txt("done"),
+            {"type": "step-finish", "reason": "stop"},
+            {"type": "compaction", "auto": True},
+        ],
+        t + 1000,
+        t + 4000,
+        modelID="claude-sonnet-4-5",
+        providerID="anthropic",
+        path={"cwd": "/workspace/nogit", "root": "/"},
+        tokens={"input": 42, "output": 8, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        cost=0.01,
+    )
+    loaded_v1 = adapters.load_bytes(
+        json.dumps(
+            {
+                "info": {"id": "ses_v1_trail", "version": "1.19.6", "time": _tm(t)},
+                "messages": [v1_m],
+            }
+        ).encode()
+    )
+    _assert_valid_doc(tmp_path, loaded_v1, "v1_trailing")
+    t_v1 = loaded_v1.trajectories[0]
+    assert [s.source for s in t_v1.steps] == ["agent", "system"]
+    assert t_v1.steps[0].metrics is not None and t_v1.steps[0].metrics.response_id == "msg_a_only"
+    assert t_v1.trajectory.environments and t_v1.trajectory.environments[0].vcs is None

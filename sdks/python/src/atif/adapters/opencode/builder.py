@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -30,6 +31,7 @@ from .actions import (
     normalize_opencode_action,
 )
 from .norm import (
+    as_mapping,
     build_environment,
     build_model_meta,
     classify_tool_error,
@@ -44,7 +46,7 @@ from .norm import (
     unwrap_tool_metadata,
 )
 from .parser import normalize_opencode_timestamp
-from .turn_state import _TurnAccumulator, as_mapping
+from .turn_state import _TurnAccumulator
 
 AGENT_NAME = "opencode"
 OPENCODE_EXT_NAMESPACE = "ai.opencode"
@@ -64,9 +66,15 @@ def duration_ms_from_epoch(start_raw: Any, end_raw: Any) -> float | None:
         and isinstance(end_raw, (int, float))
         and not isinstance(end_raw, bool)
     ):
-        diff = float(end_raw) - float(start_raw)
+        try:
+            s_val, e_val = float(start_raw), float(end_raw)
+        except OverflowError:
+            return None
+        if not (math.isfinite(s_val) and math.isfinite(e_val) and s_val > 0.0 and e_val > 0.0):
+            return None
+        diff = e_val - s_val
         if diff >= 0.0:
-            return diff * 1000.0 if abs(float(start_raw)) < 100_000_000_000 else diff
+            return diff * 1000.0 if s_val < 100_000_000_000 else diff
     return None
 
 
@@ -95,12 +103,11 @@ class _OpenCodeEventBuilder:
         self.cwd = str(
             as_mapping(info.get("location")).get("directory") or info.get("directory") or ""
         ).strip()
-        self.root_dir = str((vcs or {}).get("root_dir") or "").strip()
         self.version = str(info.get("version") or "").strip()
         self.agent_role = str(info.get("agent") or "").strip()
         self.model_id, self.provider_id, self.variant = extract_model_tuple(info.get("model"))
         self.header_emitted = False
-        self.first_ts = self.last_ts = self.max_ts = ""
+        self.first_ts = self.max_ts = ""
         self.empty_ts_events: list[dict[str, Any]] = []
         self.seen_action_ids: set[str] = set()
         self._seen_response_ids: set[str] = set()
@@ -132,7 +139,6 @@ class _OpenCodeEventBuilder:
             if not self.first_ts:
                 self.first_ts = norm
                 self._backfill_empty_ts(norm)
-            self.last_ts = norm
             self.max_ts = clamp_end_time(self.max_ts, norm) if self.max_ts else norm
             return norm
         return ""
@@ -161,7 +167,7 @@ class _OpenCodeEventBuilder:
         track_step_window: bool = True,
         **payload: Any,
     ) -> dict[str, Any]:
-        eff_ts = ts or self.max_ts or self.last_ts or self.first_ts
+        eff_ts = ts or self.max_ts
         ev_id = event_id or self.next_event_id(prefix)
         rec = make_atif_event(
             session_id=self.session_id,
@@ -230,17 +236,18 @@ class _OpenCodeEventBuilder:
             }
             if title := str(self.info.get("title") or "").strip():
                 patch["title"] = title
-            if env := build_environment(self.cwd, vcs=self.vcs, root_dir=self.root_dir):
+            if env := build_environment(self.cwd, vcs=self.vcs):
                 patch["environments"] = [env]
 
             parent_id = str(first_present(self.info, "parentID", "parent_id") or "").strip()
             fork_obj = self.info.get("fork")
             fork_sid = str(
                 (
-                    fork_obj.get("sessionID")
+                    first_present(fork_obj, "sessionID", "sessionId", "session_id")
                     if isinstance(fork_obj, Mapping)
-                    else self.info.get("fork_session_id")
+                    else None
                 )
+                or self.info.get("fork_session_id")
                 or ""
             ).strip()
             if parent_id and parent_id != self.trajectory_id:
@@ -256,30 +263,27 @@ class _OpenCodeEventBuilder:
             model_changed = model_id != self.model_id
             prov_changed = bool(provider_id) and provider_id != self.provider_id
             var_changed = bool(variant) and variant != self.variant
-            if model_changed:
-                prev_var = self.variant
-                self.model_id, self.provider_id, self.variant = model_id, provider_id, variant
+            if model_changed or prov_changed or var_changed:
+                clear_params = False
+                if model_changed:
+                    clear_params = bool(self.variant and not variant)
+                    self.model_id, self.provider_id, self.variant = model_id, provider_id, variant
+                else:
+                    if prov_changed:
+                        self.provider_id = provider_id
+                    if var_changed:
+                        self.variant = variant
                 inc_agent["name"] = AGENT_NAME
                 inc_agent["model"] = build_model_meta(
-                    self.model_id,
-                    self.provider_id,
-                    self.variant,
-                    clear_parameters=bool(prev_var and not self.variant),
+                    self.model_id, self.provider_id, self.variant, clear_parameters=clear_params
                 )
-            elif prov_changed or var_changed:
-                if prov_changed:
-                    self.provider_id = provider_id
-                if var_changed:
-                    self.variant = variant
-                inc_agent["name"] = AGENT_NAME
-                inc_agent["model"] = build_model_meta(self.model_id, self.provider_id, self.variant)
         if agent_role and agent_role != self.agent_role:
             self.agent_role = agent_role
             inc_agent["name"], inc_agent["role"] = AGENT_NAME, agent_role
         inc_patch: dict[str, Any] = {"agent": inc_agent} if inc_agent else {}
         if cwd and cwd != self.cwd:
             self.cwd = cwd
-            if env := build_environment(self.cwd, vcs=self.vcs, root_dir=self.root_dir):
+            if env := build_environment(self.cwd, vcs=self.vcs):
                 inc_patch["environments"] = [env]
         if inc_patch:
             self.emit("oc-meta", ts, trajectory=inc_patch)
@@ -293,12 +297,15 @@ class _OpenCodeEventBuilder:
         content: list[dict[str, Any]] | None = None,
         extensions: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
+        stop_reason: str = "",
     ) -> None:
         step: dict[str, Any] = {"source": source}
         if content:
             step["content"] = content
         if error is not None:
             step["error"] = error
+        if stop_reason:
+            step["stop_reason"] = stop_reason
         if extensions:
             step["extensions"] = extensions
         if ts:
@@ -445,8 +452,6 @@ class _OpenCodeEventBuilder:
         response_id: str = "",
         extensions: dict[str, Any] | None = None,
     ) -> None:
-        if not acc.has_content() and err_info is None and metrics is None:
-            return
         mid, pid, var = model_tuple
         err_src = raw_error if raw_error is not None else err_info
         aborted = is_aborted_error(err_src) if err_info is not None else False
@@ -458,6 +463,9 @@ class _OpenCodeEventBuilder:
             is_aborted=aborted,
             is_context_overflow=overflow,
         )
+        if not acc.has_content() and err_info is None and metrics is None and not stop_reason:
+            return
+        self.last_idle_outcome = None
         step: dict[str, Any] = {"source": "agent"}
         if role:
             step["agent_name"] = role
@@ -471,7 +479,7 @@ class _OpenCodeEventBuilder:
             step["error"] = err_info
             self.terminal_status = terminal_status_for_error(err_src)
             self.terminal_error = err_info
-        else:
+        elif stop_reason != "errored":
             self.terminal_status = self.terminal_error = None
         if stop_reason:
             step["stop_reason"] = stop_reason
@@ -479,10 +487,11 @@ class _OpenCodeEventBuilder:
             step["metrics"] = metrics
         if extensions:
             step["extensions"] = extensions
+        eff_start = start_ts or self.max_ts
         if start_ts:
             step["start_time"] = start_ts
         if end_ts:
-            step["end_time"] = clamp_end_time(start_ts, end_ts)
+            step["end_time"] = clamp_end_time(eff_start, end_ts)
 
         eff_rid: str | None = None
         if (clean_rid := response_id.strip()) and clean_rid not in self._seen_response_ids:
@@ -506,7 +515,7 @@ class _OpenCodeEventBuilder:
         if end_patch:
             self.emit(
                 "oc-end",
-                self.max_ts or self.last_ts or self.first_ts or EPOCH_ISO,
+                self.max_ts or EPOCH_ISO,
                 trajectory=end_patch,
             )
         return self.events

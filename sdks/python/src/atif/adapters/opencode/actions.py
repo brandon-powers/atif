@@ -30,12 +30,28 @@ from atif.adapters._common._helpers import (
 from atif.adapters._common.canonical import canonicalize_action
 from atif.adapters._common.canonical_mcp import clean_mcp_server_name
 
-from .norm import _is_seq, _nn_opt_int, extract_exit_code, unwrap_tool_metadata
+from .norm import as_seq, extract_exit_code, nn_opt_int, unwrap_tool_metadata
 
 # Canonical action types whose non-zero integer exit code denotes tool execution failure.
 EXIT_CODE_CANONICAL_TYPES = frozenset({"shell_command", "script_exec", "skill_script"})
 
 _UNIFIED_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_APPLY_PATCH_RESET_PREFIXES = (
+    "*** Begin Patch",
+    "*** Update File:",
+    "*** Move to:",
+    "*** End Patch",
+    "*** End of File",
+)
+_DIFF_HEADER_PREFIXES = (
+    "@@",
+    "diff --git ",
+    "Index: ",
+    "*** Begin Patch",
+    "*** Update File:",
+    "*** Add File:",
+    "*** Delete File:",
+)
 _ARG_KEY_ALIASES = (
     ("filePath", "file_path"),
     ("oldString", "old_string"),
@@ -50,21 +66,30 @@ _MAX_BATCH_DEPTH = 4
 def count_diff_lines(diff_body: str | None) -> tuple[int | None, int | None]:
     """Count added and deleted lines in a unified diff or patch hunk body.
 
-    Ignores leading diff headers (``Index: ``, ``===``, ``diff --git ``, ``--- ``, ``+++ ``)
-    while counting hunk lines (including lines starting with ``-- `` or ``++ ``).
+    Ignores leading diff headers (``Index: `` and its ``===`` separator, ``diff --git ``,
+    ``--- ``, ``+++ ``) and ``apply_patch`` envelopes while counting hunk lines (including
+    ``-- `` or ``++ ``).
     """
     if not diff_body:
         return None, None
     lines = diff_body.splitlines()
-    has_header = any(ln.startswith(("@@", "diff --git ", "Index: ")) for ln in lines) or (
+    has_header = any(ln.startswith(_DIFF_HEADER_PREFIXES) for ln in lines) or (
         len(lines) >= 2 and lines[0].startswith("--- ") and lines[1].startswith("+++ ")
     )
     in_hunk = not has_header
     tracked = False
     old_rem = new_rem = added = deleted = 0
-    for i, line in enumerate(lines):
+    for line in lines:
         if tracked and old_rem == 0 and new_rem == 0 and not line.startswith("\\"):
             in_hunk = tracked = False
+        if line.startswith(("diff --git ", "Index: ")) or line.startswith(
+            _APPLY_PATCH_RESET_PREFIXES
+        ):
+            in_hunk = tracked = False
+            continue
+        if line.startswith(("*** Add File:", "*** Delete File:")):
+            in_hunk, tracked = True, False
+            continue
         if line.startswith("@@"):
             if m := _UNIFIED_HUNK_RE.match(line):
                 old_rem = int(m.group(2)) if m.group(2) is not None else 1
@@ -75,17 +100,6 @@ def count_diff_lines(diff_body: str | None) -> tuple[int | None, int | None]:
             in_hunk = True
             continue
         if not in_hunk:
-            continue
-        if not tracked and (
-            line.startswith(("diff --git ", "Index: "))
-            or (
-                i == 0
-                and line.startswith("--- ")
-                and i + 1 < len(lines)
-                and lines[i + 1].startswith("+++ ")
-            )
-        ):
-            in_hunk = False
             continue
         if line.startswith("+"):
             added += 1
@@ -143,15 +157,14 @@ def _extract_subagent_trajectory_id(
     exclude_tid: str = "",
 ) -> str | None:
     eff = unwrap_tool_metadata(metadata)
-    for raw in (
-        first_present(
-            eff, "sessionID", "sessionId", "session_id", "childSessionID", "child_session_id"
-        ),
-        first_present(args, "sessionID", "sessionId", "task_id", "trajectory_id"),
-    ):
-        cand = str(raw).strip() if raw else ""
-        if cand and cand != exclude_tid:
-            return cand
+    meta_keys = ("childSessionID", "child_session_id", "sessionID", "sessionId", "session_id")
+    arg_keys = ("sessionID", "sessionId", "session_id", "task_id", "trajectory_id")
+    for src, keys in ((eff, meta_keys), (args, arg_keys)):
+        if not src:
+            continue
+        for k in keys:
+            if (cand := str(src.get(k) or "").strip()) and cand != exclude_tid:
+                return cand
     return next(
         (
             m.group(0)
@@ -162,13 +175,7 @@ def _extract_subagent_trajectory_id(
     )
 
 
-def _normalize_opencode_args(
-    tool_lower: str,
-    args: Mapping[str, Any],
-    metadata: Mapping[str, Any] | None = None,
-    *,
-    exclude_tid: str = "",
-) -> dict[str, Any]:
+def _normalize_opencode_args(tool_lower: str, args: Mapping[str, Any]) -> dict[str, Any]:
     """Translate OpenCode camelCase and V1/V2 argument keys for shared canonicalization."""
     out = dict(args)
     for src_key, dst_key in _ARG_KEY_ALIASES:
@@ -220,7 +227,7 @@ def _enrich_file_write(
 
     matched: Mapping[str, Any] | None = None
     files_add = files_del = None
-    if _is_seq(raw_files := meta.get("files")):
+    if raw_files := as_seq(meta.get("files")):
         entries = [f for f in raw_files if isinstance(f, Mapping)]
         target = str(fw.get("path") or "").replace("\\", "/")
         matched = (
@@ -242,26 +249,34 @@ def _enrich_file_write(
             if isinstance(patch, str) and patch.strip() and not upstream_diff:
                 fw["diff"], upstream_diff = patch, True
             files_add, files_del = (
-                _nn_opt_int(matched.get("additions")),
-                _nn_opt_int(matched.get("deletions")),
+                nn_opt_int(matched.get("additions")),
+                nn_opt_int(matched.get("deletions")),
             )
         elif entries:
-            adds = [v for e in entries if (v := _nn_opt_int(e.get("additions"))) is not None]
-            dels = [v for e in entries if (v := _nn_opt_int(e.get("deletions"))) is not None]
+            adds = [v for e in entries if (v := nn_opt_int(e.get("additions"))) is not None]
+            dels = [v for e in entries if (v := nn_opt_int(e.get("deletions"))) is not None]
             files_add, files_del = (sum(adds) if adds else None), (sum(dels) if dels else None)
 
     if isinstance(fw.get("diff"), str) and fw["diff"]:
-        for key, val in zip(
-            ("lines_added", "lines_deleted"), count_diff_lines(fw["diff"]), strict=True
-        ):
-            if val is not None:
-                if upstream_diff:
-                    fw[key] = val
-                else:
-                    fw.setdefault(key, val)
+        added, deleted = count_diff_lines(fw["diff"])
+        has_diff_body = (
+            any(
+                ln.startswith(("@@", "*** Add File:", "*** Delete File:"))
+                for ln in fw["diff"].splitlines()
+            )
+            or (added or 0) > 0
+            or (deleted or 0) > 0
+        )
+        if has_diff_body or (files_add is None and files_del is None):
+            for key, val in (("lines_added", added), ("lines_deleted", deleted)):
+                if val is not None:
+                    if upstream_diff and has_diff_body:
+                        fw[key] = val
+                    else:
+                        fw.setdefault(key, val)
     elif isinstance(filediff := meta.get("filediff"), Mapping):
         for src_k, dst_k in (("additions", "lines_added"), ("deletions", "lines_deleted")):
-            if (val := _nn_opt_int(filediff.get(src_k))) is not None:
+            if (val := nn_opt_int(filediff.get(src_k))) is not None:
                 fw.setdefault(dst_k, val)
     for key, val in (("lines_added", files_add), ("lines_deleted", files_del)):
         if val is not None:
@@ -332,7 +347,7 @@ def normalize_opencode_action(
     t_lower = t_name.lower()
     eff_meta = unwrap_tool_metadata(metadata)
     raw_args = dict(arguments) if isinstance(arguments, Mapping) else {}
-    norm_args = _normalize_opencode_args(t_lower, raw_args, eff_meta, exclude_tid=exclude_tid)
+    norm_args = _normalize_opencode_args(t_lower, raw_args)
     eff_exit = exit_code if exit_code is not None else extract_exit_code(eff_meta)
 
     if t_lower in ("opencode_models", "opencode_list_mcp_resources", "opencode_read_mcp_resource"):
@@ -360,7 +375,7 @@ def normalize_opencode_action(
         ):
             eff_name = "run_script"
             if not first_present(norm_args, "language", "lang"):
-                norm_args["language"] = "typescript"
+                norm_args["language"] = "javascript"
         canon = canonicalize_action(eff_name, norm_args, cwd=cwd, exit_code=eff_exit)
 
     if canon is not None:
@@ -385,6 +400,8 @@ def normalize_opencode_action(
             canon["web_fetch"] = wf
         elif ctype == "subagent" and isinstance(canon.get("subagent"), Mapping):
             sub = dict(canon["subagent"])
+            if exclude_tid and str(sub.get("trajectory_id") or "").strip() == exclude_tid:
+                sub.pop("trajectory_id", None)
             if child_tid := _extract_subagent_trajectory_id(
                 raw_args, eff_meta, output_text, exclude_tid=exclude_tid
             ):

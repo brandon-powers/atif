@@ -99,7 +99,7 @@ def normalize_agy_timestamp(value: Any) -> str:
 
 
 def _is_excluded_line(obj: Mapping[str, Any]) -> bool:
-    """Reject ATIF, OTLP, Claude Code, Codex, and Cursor objects so detection never collides."""
+    """Reject ATIF, OTLP, Claude Code, Codex, Cursor, and OpenCode objects to avoid collisions."""
     if "schema_version" in obj or isinstance(obj.get("steps"), list):
         return True
     if obj.get("type") in ("meta", "event", "header", "footer") and (

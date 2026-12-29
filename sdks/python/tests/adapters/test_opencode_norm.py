@@ -17,194 +17,305 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from atif.adapters.opencode.actions import count_diff_lines, normalize_opencode_action
+from atif.adapters.opencode.builder import duration_ms_from_epoch, duration_ms_from_iso
 from atif.adapters.opencode.norm import (
+    build_environment,
     classify_tool_error,
     convert_opencode_file_part,
     extract_exit_code,
     extract_opencode_metrics,
+    extract_tool_output_parts,
+    is_aborted_error,
+    normalize_error_info,
+)
+
+_WS = "/workspace"
+_NPM_DIFF = (
+    "Index: app.py\n===================================================================\n"
+    "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
 )
 
 
-def test_canonical_action_mappings() -> None:
-    """Native OpenCode V1/V2 tools and MCP tools map accurately to ATIF canonical actions."""
-    # bash / shell
-    c_shell = normalize_opencode_action(
-        "bash", {"command": "pytest -q", "workdir": "/workspace", "timeout": 5000}, exit_code=0
-    )
-    assert c_shell == {
-        "type": "shell_command",
-        "shell_command": {
-            "command": "pytest -q",
-            "cwd": "/workspace",
-            "exit_code": 0,
-            "timeout_sec": 5.0,
-        },
-    }
+def _act(kind: str, *, mcp: dict[str, str] | None = None, **fields: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {"type": kind}
+    if fields:
+        out[kind] = fields
+    if mcp is not None:
+        out["mcp"] = mcp
+    return out
 
-    # read (V1 camelCase filePath + offset/limit -> line_start/line_end)
-    c_read = normalize_opencode_action(
-        "read", {"filePath": "/workspace/src/main.py", "offset": 10, "limit": 20}
-    )
-    assert c_read == {
-        "type": "file_read",
-        "file_read": {
-            "scope": "workspace",
-            "path": "/workspace/src/main.py",
-            "line_start": 10,
-            "line_end": 29,
-        },
-    }
 
-    # write -> operation="create"
-    c_write = normalize_opencode_action(
-        "write", {"filePath": "/workspace/new.py", "content": "x = 1\n"}
-    )
-    assert c_write is not None
-    assert c_write["type"] == "file_write"
-    assert c_write["file_write"]["operation"] == "create"
-    assert c_write["file_write"]["path"] == "/workspace/new.py"
+def _ws(kind: str, *, mcp: dict[str, str] | None = None, **fields: Any) -> dict[str, Any]:
+    return _act(kind, mcp=mcp, scope="workspace", **fields)
 
-    # edit (oldString / newString -> unified diff + line counts)
-    c_edit = normalize_opencode_action(
-        "edit",
-        {"path": "/workspace/app.py", "oldString": "a = 1", "newString": "a = 2"},
-    )
-    assert c_edit is not None
-    assert c_edit["type"] == "file_write"
-    assert c_edit["file_write"]["operation"] == "edit"
-    assert c_edit["file_write"]["lines_added"] == 1
-    assert c_edit["file_write"]["lines_deleted"] == 1
-    assert "-a = 1" in c_edit["file_write"]["diff"]
-    assert "+a = 2" in c_edit["file_write"]["diff"]
 
-    # patch (V2 patchText using Codex patch grammar)
-    patch_text = "*** Begin Patch\n*** Add File: demo.py\n+print('ok')\n*** End Patch"
-    c_patch = normalize_opencode_action("patch", {"patchText": patch_text})
-    assert c_patch is not None
-    assert c_patch["type"] == "file_write"
-    assert c_patch["file_write"]["path"] == "demo.py"
-    assert c_patch["file_write"]["operation"] == "create"
+def _mcp(server: str, tool: str) -> dict[str, str]:
+    return {"server_name": server, "tool_name": tool}
 
-    # grep with include ext glob
-    c_grep = normalize_opencode_action(
-        "grep", {"pattern": "TODO", "path": "/workspace/src", "include": "*.py"}
-    )
-    assert c_grep == {
-        "type": "file_search",
-        "file_search": {
-            "scope": "workspace",
-            "query": "TODO",
-            "directory": "/workspace/src",
-            "file_extensions": [".py"],
-        },
-    }
 
-    # glob & V1 list
-    c_glob = normalize_opencode_action("glob", {"pattern": "**/*.ts", "path": "/workspace"})
-    assert c_glob == {
-        "type": "file_list",
-        "file_list": {"scope": "workspace", "directory": "/workspace", "glob_pattern": "**/*.ts"},
-    }
-    c_list = normalize_opencode_action("list", {"path": "/workspace/src"})
-    assert c_list == {
-        "type": "file_list",
-        "file_list": {"scope": "workspace", "directory": "/workspace/src"},
-    }
+def _case(
+    tool: str, args: dict[str, Any], expected: dict[str, Any], **kw: Any
+) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    return tool, args, kw, expected
 
-    # webfetch & websearch
-    c_fetch = normalize_opencode_action(
-        "webfetch", {"url": "https://example.com/docs"}, metadata={"status": 200}
-    )
-    assert c_fetch == {
-        "type": "web_fetch",
-        "web_fetch": {"url": "https://example.com/docs", "response_status": 200},
-    }
-    c_search = normalize_opencode_action("websearch", {"query": "ATIF v2.0 spec"})
-    assert c_search == {"type": "search", "search": {"query": "ATIF v2.0 spec", "source": "web"}}
 
-    # subagent (V2) & task (V1)
-    c_sub = normalize_opencode_action(
-        "subagent",
-        {"agent": "explore", "prompt": "Find routes"},
-        metadata={"sessionID": "ses_sub_99"},
-    )
-    assert c_sub == {
-        "type": "subagent",
-        "subagent": {
-            "trajectory_id": "ses_sub_99",
-            "agent_name": "explore",
-            "prompt": "Find routes",
-        },
-    }
-    c_task = normalize_opencode_action(
+def _fw(tool: str, args: dict[str, Any], metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    res = normalize_opencode_action(tool, args, metadata=metadata)
+    assert res is not None and res["type"] == "file_write"
+    return res["file_write"]
+
+
+def _te(kind: str, message: str) -> dict[str, str]:
+    return {"type": kind, "message": message}
+
+
+_Q_ARGS = {
+    "questions": [
+        {"question": "Which database?", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}
+    ]
+}
+
+_ACTION_CASES = [
+    _case(
+        "bash",
+        {"command": "pytest -q", "workdir": _WS, "timeout": 5000},
+        _act("shell_command", command="pytest -q", cwd=_WS, exit_code=0, timeout_sec=5.0),
+        exit_code=0,
+    ),
+    _case(
+        "read",
+        {"filePath": f"{_WS}/src/main.py", "offset": 10, "limit": 20},
+        _ws("file_read", path=f"{_WS}/src/main.py", line_start=10, line_end=29),
+    ),
+    _case(
+        "grep",
+        {"pattern": "TODO", "path": f"{_WS}/src", "include": "*.py"},
+        _ws("file_search", query="TODO", directory=f"{_WS}/src", file_extensions=[".py"]),
+    ),
+    _case(
+        "glob",
+        {"pattern": "**/*.ts", "path": _WS},
+        _ws("file_list", directory=_WS, glob_pattern="**/*.ts"),
+    ),
+    _case("list", {"path": f"{_WS}/src"}, _ws("file_list", directory=f"{_WS}/src")),
+    _case(
+        "list",
+        {"path": "/repo"},
+        _ws("file_list", directory="/repo", mcp=_mcp("fs-server", "list")),
+        metadata={"mcpApp": {"server": "fs-server"}},
+    ),
+    _case(
+        "websearch",
+        {"query": "ATIF v2.0 spec"},
+        _act("search", query="ATIF v2.0 spec", source="web"),
+    ),
+    _case(
         "task",
-        {"subagent_type": "general", "prompt": "Audit auth"},
+        {"subagent_type": "general", "prompt": "Review auth"},
+        _act("subagent", trajectory_id="ses_sub_v1", agent_name="general", prompt="Review auth"),
         metadata={"sessionId": "ses_sub_v1"},
-    )
-    assert c_task == {
-        "type": "subagent",
-        "subagent": {
-            "trajectory_id": "ses_sub_v1",
-            "agent_name": "general",
-            "prompt": "Audit auth",
-        },
-    }
-
-    # question -> elicitation
-    c_q = normalize_opencode_action(
+    ),
+    _case(
         "question",
-        {
-            "questions": [
-                {
-                    "question": "Which database?",
-                    "options": [{"label": "SQLite"}, {"label": "Postgres"}],
-                }
-            ]
-        },
-    )
-    assert c_q == {
-        "type": "elicitation",
-        "elicitation": {"question": "Which database?", "choices": ["SQLite", "Postgres"]},
-    }
-
-    # skill -> skill_activate
-    c_skill = normalize_opencode_action("skill", {"id": "code-review"})
-    assert c_skill == {"type": "skill_activate", "skill_activate": {"skill_name": "code-review"}}
-
-    # execute (V2 Code Mode) -> script_exec
-    c_exec = normalize_opencode_action("execute", {"code": "console.log(1)"}, exit_code=0)
-    assert c_exec == {
-        "type": "script_exec",
-        "script_exec": {"language": "typescript", "source": "console.log(1)", "exit_code": 0},
-    }
-
-    # MCP tools: prefix form & metadata form
-    c_mcp1 = normalize_opencode_action("mcp__postgres__query", {"sql": "SELECT 1"})
-    assert c_mcp1 is not None
-    assert c_mcp1["mcp"] == {"server_name": "postgres", "tool_name": "query"}
-
-    c_mcp2 = normalize_opencode_action(
+        _Q_ARGS,
+        _act("elicitation", question="Which database?", choices=["SQLite", "Postgres"]),
+    ),
+    _case("skill", {"id": "code-review"}, _act("skill_activate", skill_name="code-review")),
+    _case(
+        "execute",
+        {"code": "console.log(1)"},
+        _act("script_exec", language="javascript", source="console.log(1)", exit_code=0),
+        exit_code=0,
+    ),
+    _case(
+        "execute",
+        {"code": "console.log(1)"},
+        _act(
+            "script_exec",
+            language="javascript",
+            source="console.log(1)",
+            mcp=_mcp("sandbox", "run_ts"),
+        ),
+        metadata={"mcp": {"server": "sandbox", "tool": "run_ts"}},
+    ),
+    _case(
         "github_get_issue",
         {"issue_number": 7},
+        _act("mcp_tool", mcp=_mcp("github", "get_issue")),
         metadata={"mcp": {"server": "github", "tool": "get_issue"}},
+    ),
+    _case(
+        "mcp__postgres__query", {"sql": "SELECT 1"}, _act("mcp_tool", mcp=_mcp("postgres", "query"))
+    ),
+]
+
+
+@pytest.mark.parametrize(("tool", "args", "kw", "expected"), _ACTION_CASES)
+def test_canonical_action_mappings(
+    tool: str, args: dict[str, Any], kw: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """Native OpenCode V1/V2 tools and MCP provenance map accurately to ATIF canonical actions."""
+    assert normalize_opencode_action(tool, args, **kw) == expected
+
+
+_SUBAGENT_CASES: list[tuple[dict[str, Any], dict[str, Any] | None, str, str, str | None]] = [
+    ({}, {"sessionID": "ses_sub_99"}, "", "", "ses_sub_99"),
+    ({}, None, "seen ses_self_01 then ses_child_02", "ses_self_01", "ses_child_02"),
+    (
+        {},
+        {"sessionID": "ses_self", "childSessionID": "ses_child_99"},
+        "",
+        "ses_self",
+        "ses_child_99",
+    ),
+    ({"session_id": "ses_from_arg"}, None, "", "ses_self", "ses_from_arg"),
+    ({"trajectory_id": "ses_self"}, None, "", "ses_self", None),
+]
+
+
+def test_webfetch_subagent_and_discovery_actions() -> None:
+    """Covers web_fetch status bounds, subagent ID precedence/self-loop guard, and discovery."""
+    for url, status, exp_st in (
+        ("https://example.com/docs", 200, 200),
+        ("https://example.com", 404, 404),
+        ("https://example.com", 42, None),
+    ):
+        exp = {"url": url, **({"response_status": exp_st} if exp_st else {})}
+        res = normalize_opencode_action("webfetch", {"url": url}, metadata={"status": status})
+        assert res == {"type": "web_fetch", "web_fetch": exp}
+
+    for extra, meta, out, excl, tid in _SUBAGENT_CASES:
+        res = normalize_opencode_action(
+            "subagent",
+            {"agent": "explore", "prompt": "hi", **extra},
+            metadata=meta,
+            output_text=out,
+            exclude_tid=excl,
+        )
+        exp = {"agent_name": "explore", "prompt": "hi", **({"trajectory_id": tid} if tid else {})}
+        assert res == {"type": "subagent", "subagent": exp}
+
+    for tool, args, query, rtype in (
+        ("opencode_models", {"provider": "anthropic"}, "anthropic", "model"),
+        ("opencode_list_mcp_resources", {"server": "gh"}, "gh", "mcp_resource"),
+        ("opencode_read_mcp_resource", {"uri": "mcp://gh/1"}, "mcp://gh/1", "mcp_resource"),
+    ):
+        assert normalize_opencode_action(tool, args) == _act(
+            "resource_discovery", query=query, types=[rtype]
+        )
+
+
+def test_file_write_patch_and_batch_actions() -> None:
+    """Covers write/edit/patch file_write metadata fallbacks and recursive batch depth capping."""
+    w = _fw("write", {"filePath": f"{_WS}/new.py", "content": "x = 1\n"})
+    assert w["operation"] == "create" and w["path"] == f"{_WS}/new.py"
+
+    fd_w = _fw(
+        "write",
+        {"filePath": "/r/x.py", "content": "x=2"},
+        {"filediff": {"before": "x=1", "additions": 1, "deletions": 0}},
     )
-    assert c_mcp2 == {
-        "type": "mcp_tool",
-        "mcp": {"server_name": "github", "tool_name": "get_issue"},
+    assert fd_w["operation"] == "edit" and fd_w["lines_added"] == 1
+
+    ed = _fw("edit", {"path": f"{_WS}/app.py", "oldString": "a = 1", "newString": "a = 2"})
+    assert ed["operation"] == "edit" and (ed["lines_added"], ed["lines_deleted"]) == (1, 1)
+    assert "-a = 1" in ed["diff"] and "+a = 2" in ed["diff"]
+
+    v2_f = {
+        "file": "app.py",
+        "patch": _NPM_DIFF,
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
     }
-
-
-def test_metrics_and_approval_classification() -> None:
-    """Inclusive token metrics and user/policy permission rejections normalize accurately."""
-    m = extract_opencode_metrics(
-        {"input": 100, "output": 50, "reasoning": 20, "cache": {"read": 300, "write": 40}},
-        cost=0.015,
-        duration_ms=1250.0,
-        time_to_first_token_ms=180.0,
-        retry_count=2,
+    v2_ed = _fw(
+        "edit",
+        {"filePath": "/repo/app.py", "oldString": "", "newString": "x = 1\n"},
+        {"files": [v2_f]},
     )
-    assert m == {
+    assert v2_ed["diff"] == _NPM_DIFF and v2_ed["operation"] == "edit"
+    assert (v2_ed["lines_added"], v2_ed["lines_deleted"]) == (1, 1)
+
+    hdr = _fw(
+        "edit",
+        {"path": "/w/a.py"},
+        {
+            "diff": "--- a/a.py\n+++ a/a.py\n",
+            "files": [{"path": "a.py", "additions": 3, "deletions": 1}],
+        },
+    )
+    assert (hdr["lines_added"], hdr["lines_deleted"]) == (3, 1)
+
+    pt = _fw(
+        "patch",
+        {"patchText": "*** Begin Patch\n*** Add File: demo.py\n+print('ok')\n*** End Patch"},
+    )
+    assert pt["path"] == "demo.py" and pt["operation"] == "create"
+
+    mfiles = [
+        {"file": "a.py", "additions": 2, "deletions": 1},
+        {"file": "b.py", "additions": 3, "deletions": 4},
+    ]
+    multi = _fw("patch", {"path": "/r/z.py"}, {"files": mfiles})
+    assert (multi["lines_added"], multi["lines_deleted"]) == (5, 5)
+
+    calls = [
+        {"tool": "read", "parameters": {"filePath": "/repo/a.py"}},
+        {"tool": "list", "parameters": {"path": "/repo"}},
+        {"tool": "execute", "parameters": {"code": "1 + 1"}},
+    ]
+    batch = normalize_opencode_action("batch", {"tool_calls": calls})
+    assert batch is not None and batch["type"] == "multi"
+    assert [a["type"] for a in batch["multi"]["actions"]] == [
+        "file_read",
+        "file_list",
+        "script_exec",
+    ]
+
+    nested: dict[str, Any] = {"tool": "list", "parameters": {"path": "/r"}}
+    for _ in range(5):
+        nested = {"tool": "batch", "parameters": {"tool_calls": [nested]}}
+    leaf = normalize_opencode_action("batch", nested["parameters"])
+    while leaf is not None and leaf["multi"]["actions"]:
+        leaf = leaf["multi"]["actions"][0]
+    assert leaf == {"type": "multi", "multi": {"actions": []}}
+
+
+_DIFF_CASES = [
+    (_NPM_DIFF, (1, 1)),
+    ("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n", (1, 1)),
+    (
+        "*** Begin Patch\n*** Add File: a.py\n+line1\n+line2\n"
+        "*** Update File: b.py\n@@\n-old\n+new\n*** Delete File: c.py\n*** End Patch\n",
+        (3, 1),
+    ),
+    (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,10 +1,10 @@\n-a1\n+a2\n"
+        "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1,1 +1,1 @@\n-b1\n+b2\n",
+        (2, 2),
+    ),
+    ("*** Delete File: old.py\n-line1\n-line2\n*** End Patch\n", (0, 2)),
+    ("+keep\n--- old\n+++ new\n", (2, 1)),
+]
+
+
+@pytest.mark.parametrize(("diff_body", "expected"), _DIFF_CASES)
+def test_count_diff_lines(diff_body: str, expected: tuple[int, int]) -> None:
+    """Unified, git, headerless, truncated multi-file, and apply_patch diffs count accurately."""
+    assert count_diff_lines(diff_body) == expected
+
+
+def test_metrics_and_duration_normalization() -> None:
+    """Covers inclusive/mixed tokens, cost=0.0, invalid fields, and non-finite/negative times."""
+    toks = {"input": 100, "output": 50, "reasoning": 20, "cache": {"read": 300, "write": 40}}
+    assert extract_opencode_metrics(
+        toks, cost=0.015, duration_ms=1250.0, time_to_first_token_ms=180.0, retry_count=2
+    ) == {
         "input_tokens": 440,
         "output_tokens": 70,
         "cache_read_tokens": 300,
@@ -217,172 +328,151 @@ def test_metrics_and_approval_classification() -> None:
         "retry_count": 2,
     }
 
-    # Already-inclusive legacy total safeguard
-    m_inc = extract_opencode_metrics(
-        {
-            "total": 500,
-            "input": 400,
-            "output": 100,
-            "reasoning": 20,
-            "cache": {"read": 150, "write": 0},
+    inc = {
+        "total": 500,
+        "input": 400,
+        "output": 100,
+        "reasoning": 20,
+        "cache": {"read": 150, "write": 0},
+    }
+    m_inc = extract_opencode_metrics(inc)
+    assert m_inc is not None and (m_inc["input_tokens"], m_inc["output_tokens"]) == (400, 100)
+
+    m_zero = extract_opencode_metrics({"input": "bad", "output": 10}, cost=0.0)
+    assert m_zero is not None and m_zero["cost_usd"] == 0.0
+    assert "input_tokens" not in m_zero and m_zero["output_tokens"] == 10
+
+    mix_t = {"input": 100, "output": 50, "cache": {"read": 30}, "reasoning": 20, "total": 180}
+    mixed = extract_opencode_metrics(
+        mix_t, duration_ms=float("inf"), time_to_first_token_ms=float("nan")
+    )
+    assert mixed is not None and (mixed["input_tokens"], mixed["output_tokens"]) == (130, 50)
+    assert "duration_ms" not in mixed and "time_to_first_token_ms" not in mixed
+
+    for start, end in (
+        (0, 1761818400000),
+        (-5, 1000),
+        (float("nan"), 1000),
+        (1000, float("inf")),
+        (10**400, 10**400 + 1),
+    ):
+        assert duration_ms_from_epoch(start, end) is None
+    assert duration_ms_from_iso("2025-10-30T10:00:05Z", "2025-10-30T10:00:01Z") is None
+
+
+_TOOL_ERROR_CASES = [
+    (
+        _te("permission.rejected", "Blocked by permission rule: deny rm -rf"),
+        "rejected",
+        "policy",
+        "2025-10-30T10:00:05Z",
+    ),
+    (_te("permission.rejected", "Permission denied: shell"), "rejected", "policy", ""),
+    (_te("aborted", "The user declined this tool call"), "rejected", "user", ""),
+    ("The user rejected permission for bash", "rejected", "user", ""),
+    (_te("tool.execution", "ENOENT"), None, None, ""),
+    (
+        _te("aborted", "Permission request cancelled because the location shut down."),
+        None,
+        None,
+        "",
+    ),
+    (_te("permission.timeout", "timed out"), "timeout", "user", ""),
+    (_te("error", "Permission denied: runtime/output.ts"), "rejected", "policy", ""),
+    (_te("error", "Permission prompt timed out waiting for user"), "timeout", "user", ""),
+    ("Timeout checking file permissions on /mnt/nfs", None, None, ""),
+    ("open /etc/shadow: permission denied: EACCES", None, None, ""),
+    ({"code": "ETIMEDOUT", "message": "permission timeout"}, None, None, ""),
+]
+
+
+@pytest.mark.parametrize(("raw", "decision", "authority", "dt"), _TOOL_ERROR_CASES)
+def test_tool_error_and_approval_classification(
+    raw: Any, decision: str | None, authority: str | None, dt: str
+) -> None:
+    """Classifies policy/user rejections, timeouts, shutdown cancels, and OS/tool failures."""
+    errored, err, appr = classify_tool_error(raw, decision_time=dt)
+    msg = raw if isinstance(raw, str) else raw["message"]
+    code = None if isinstance(raw, str) else (raw.get("type") or raw.get("code"))
+    exp_err = {"message": msg, **({"code": code} if code else {})}
+    exp_appr = (
+        None
+        if decision is None
+        else {
+            "decision": decision,
+            "authority": authority,
+            "reason": msg,
+            **({"decision_time": dt} if dt else {}),
         }
     )
-    assert m_inc is not None
-    assert m_inc["input_tokens"] == 400
-    assert m_inc["output_tokens"] == 100
+    assert (errored, err, appr) == (True, exp_err, exp_appr)
 
-    # Policy permission denial
-    errored, err, appr = classify_tool_error(
-        {"type": "permission.rejected", "message": "Blocked by permission rule: deny rm -rf"},
-        decision_time="2025-10-30T10:00:05Z",
-    )
-    assert errored is True
-    assert err == {
-        "code": "permission.rejected",
-        "message": "Blocked by permission rule: deny rm -rf",
+
+def test_aborts_error_info_exit_codes_and_environment() -> None:
+    """Covers abort specificity, error normalization, exit codes, and vcs.root_dir trimming."""
+    for msg, expected in (
+        ("Connection aborted by peer", False),
+        ("EINTR: interrupted system call", False),
+        ("Connection interrupted by remote host", False),
+        ("The task aborted with exit code 1", False),
+        ("Operation aborted by user", True),
+        ("The user cancelled the request", True),
+    ):
+        assert is_aborted_error(msg) is expected
+
+    assert normalize_error_info(True) is None
+    assert normalize_error_info({"code": "E_RATE", "message": "slow down"}) == {
+        "code": "E_RATE",
+        "message": "slow down",
     }
-    assert appr == {
-        "decision": "rejected",
-        "authority": "policy",
-        "reason": "Blocked by permission rule: deny rm -rf",
-        "decision_time": "2025-10-30T10:00:05Z",
-    }
-
-    # Real OpenCode v2 Permission.BlockedError format (`Permission denied: <action>`)
-    errored_real, err_real, appr_real = classify_tool_error(
-        {"type": "permission.rejected", "message": "Permission denied: shell"}
-    )
-    assert errored_real is True
-    assert err_real == {"code": "permission.rejected", "message": "Permission denied: shell"}
-    assert appr_real == {
-        "decision": "rejected",
-        "authority": "policy",
-        "reason": "Permission denied: shell",
-    }
-
-    # V2 aborted user decline
-    errored2, err2, appr2 = classify_tool_error(
-        {"type": "aborted", "message": "The user declined this tool call"}
-    )
-    assert errored2 is True
-    assert err2 is not None and err2["code"] == "aborted"
-    assert appr2 is not None and appr2["decision"] == "rejected" and appr2["authority"] == "user"
-
-    # V1 string denial vs ordinary tool failure
-    _, _, appr_v1 = classify_tool_error("The user rejected permission for bash")
-    assert appr_v1 is not None and appr_v1["decision"] == "rejected"
-
-    _, err_plain, appr_plain = classify_tool_error({"type": "tool.execution", "message": "ENOENT"})
-    assert err_plain == {"code": "tool.execution", "message": "ENOENT"}
-    assert appr_plain is None
-
-
-def test_norm_edge_cases_and_permissions() -> None:
-    """Covers web_fetch bounds, edit metadata.files, diff headers, batch, mcp, cost=0.0, perms."""
-    # web_fetch.response_status enforces 100..599.
-    wf_bad = normalize_opencode_action(
-        "webfetch", {"url": "https://example.com"}, metadata={"status": 42}
-    )
-    assert wf_bad is not None and "response_status" not in wf_bad["web_fetch"]
-    wf_ok = normalize_opencode_action(
-        "webfetch", {"url": "https://example.com"}, metadata={"status": 404}
-    )
-    assert wf_ok is not None and wf_ok["web_fetch"]["response_status"] == 404
-
-    # Generic metadata.code is NOT treated as a process exit code.
     assert extract_exit_code({"code": 200}) is None
     assert extract_exit_code({"metadata": {"exit": 7}}) == 7
+    assert build_environment("/w", vcs={"system": "git", "root_dir": "   "}) == {
+        "cwd": "/w",
+        "vcs": {"system": "git"},
+    }
 
-    # Diff header counting ignores Index:/===/diff --git/---/+++.
-    npm_diff = (
-        "Index: app.py\n===================================================================\n"
-        "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
-    )
-    assert count_diff_lines(npm_diff) == (1, 1)
-    git_diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n"
-    assert count_diff_lines(git_diff) == (1, 1)
 
-    # Real V2 edit metadata.files + empty oldString create/edit handling.
-    v2_edit = normalize_opencode_action(
-        "edit",
-        {"filePath": "/repo/app.py", "oldString": "", "newString": "x = 1\n"},
-        metadata={
-            "files": [
-                {
-                    "file": "app.py",
-                    "patch": npm_diff,
-                    "status": "modified",
-                    "additions": 1,
-                    "deletions": 1,
-                }
-            ]
-        },
-    )
-    assert v2_edit is not None
-    fw = v2_edit["file_write"]
-    assert fw["diff"] == npm_diff
-    assert fw["lines_added"] == 1 and fw["lines_deleted"] == 1
-    assert fw["operation"] == "edit"
+_FILE_PART_CASES: list[tuple[dict[str, Any], str, str, str, str]] = [
+    ({"url": "data:image/png;base64,iVBORw0KGgo="}, "image", "", "image/png", ""),
+    (
+        {"data": "iVBOR", "mime": "image/png", "name": "a.png"},
+        "image",
+        "data:image/png;base64,iVBOR",
+        "image/png",
+        "a.png",
+    ),
+    (
+        {"data": "YWJj"},
+        "document",
+        "data:application/octet-stream;base64,YWJj",
+        "application/octet-stream",
+        "",
+    ),
+    (
+        {"source": {"uri": "file:///d.pdf"}, "mime": "application/pdf", "filename": "d.pdf"},
+        "document",
+        "",
+        "application/pdf",
+        "d.pdf",
+    ),
+    ({"data": "DATA:image/png;base64,AAA"}, "image", "", "image/png", ""),
+]
 
-    # Early-return tools (list/execute) still attach orthogonal MCP provenance + mcpApp.
-    list_mcp = normalize_opencode_action(
-        "list", {"path": "/repo"}, metadata={"mcpApp": {"server": "fs-server"}}
-    )
-    assert list_mcp is not None and list_mcp["type"] == "file_list"
-    assert list_mcp["mcp"] == {"server_name": "fs-server", "tool_name": "list"}
 
-    exec_mcp = normalize_opencode_action(
-        "execute",
-        {"code": "console.log(1)"},
-        metadata={"mcp": {"server": "sandbox", "tool": "run_ts"}},
-    )
-    assert exec_mcp is not None and exec_mcp["type"] == "script_exec"
-    assert exec_mcp["mcp"] == {"server_name": "sandbox", "tool_name": "run_ts"}
+def test_file_parts_and_tool_output_parts() -> None:
+    """Covers data/DATA URIs, MIME defaults, source.uri PDFs, and mixed tool output attachments."""
+    for raw, kind, uri, mime, fname in _FILE_PART_CASES:
+        exp_uri = uri or raw.get("url") or raw.get("data") or raw["source"]["uri"]
+        src = {"uri": exp_uri, "media_type": mime, **({"filename": fname} if fname else {})}
+        assert convert_opencode_file_part(raw) == {"type": kind, "source": src}
 
-    # Recursive batch normalization.
-    batch = normalize_opencode_action(
-        "batch",
-        {
-            "tool_calls": [
-                {"tool": "read", "parameters": {"filePath": "/repo/a.py"}},
-                {"tool": "list", "parameters": {"path": "/repo"}},
-                {"tool": "execute", "parameters": {"code": "1 + 1"}},
-            ]
-        },
-    )
-    assert batch is not None and batch["type"] == "multi"
-    assert [a["type"] for a in batch["multi"]["actions"]] == [
-        "file_read",
-        "file_list",
-        "script_exec",
-    ]
-
-    # Explicit cost=0.0 preserved; invalid token string omitted rather than coerced to 0.
-    m = extract_opencode_metrics({"input": "bad", "output": 10}, cost=0.0)
-    assert m is not None and m["cost_usd"] == 0.0 and "input_tokens" not in m
-    assert m["output_tokens"] == 10
-
-    # Permission.CancelledError shutdown is system cancel (no approval); timeout mapped.
-    _, _, cancel_app = classify_tool_error(
-        {
-            "type": "aborted",
-            "message": "Permission request cancelled because the location shut down.",
-        }
-    )
-    assert cancel_app is None
-    _, _, timeout_app = classify_tool_error({"type": "permission.timeout", "message": "timed out"})
-    assert timeout_app is not None and timeout_app["decision"] == "timeout"
-
-    # Subagent self-reference guard.
-    sub = normalize_opencode_action(
-        "subagent",
-        {"agent": "explore", "prompt": "check"},
-        output_text="seen ses_self_01 then ses_child_02",
-        exclude_tid="ses_self_01",
-    )
-    assert sub is not None and sub["subagent"]["trajectory_id"] == "ses_child_02"
-
-    # data: URI MIME sniffing when explicit mime absent.
-    img = convert_opencode_file_part({"url": "data:image/png;base64,iVBORw0KGgo="})
-    assert img is not None and img["type"] == "image"
-    assert img["source"]["media_type"] == "image/png"
+    payload = {
+        "content": [
+            {"type": "text", "text": "ok"},
+            {"type": "file", "url": "data:image/png;base64,AA=="},
+        ],
+        "attachments": [{"data": "QQ==", "mime": "text/plain", "name": "n.txt"}],
+    }
+    parts, text = extract_tool_output_parts(payload)
+    assert text == "ok" and [p["type"] for p in parts] == ["text", "image", "document"]

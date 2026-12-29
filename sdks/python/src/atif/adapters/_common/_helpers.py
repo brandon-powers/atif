@@ -229,7 +229,7 @@ def parse_json_or_jsonl(
             parsed = json.loads(text)
             if isinstance(parsed, dict):
                 return dict(cast(Mapping[str, Any], parsed)), [], c_hash
-        except (json.JSONDecodeError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             pass
     if text.startswith("[") and text.endswith("]"):
         try:
@@ -241,7 +241,7 @@ def parse_json_or_jsonl(
                     [dict(cast(Mapping[str, Any], x)) for x in arr_items if isinstance(x, Mapping)],
                     c_hash,
                 )
-        except (json.JSONDecodeError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             pass
 
     parsed_lines: list[dict[str, Any]] = []
@@ -253,7 +253,7 @@ def parse_json_or_jsonl(
             obj = json.loads(s)
             if isinstance(obj, dict):
                 parsed_lines.append(dict(cast(Mapping[str, Any], obj)))
-        except (json.JSONDecodeError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             continue
     return None, parsed_lines, c_hash
 
@@ -555,7 +555,7 @@ def infer_canonical_type(canonical: dict[str, Any] | None) -> dict[str, Any] | N
     return canonical
 
 
-_OPENCODE_V2_MSG_TYPES = frozenset(
+OPENCODE_V2_MESSAGE_TYPES = frozenset(
     {
         "user",
         "assistant",
@@ -570,27 +570,56 @@ _OPENCODE_V2_MSG_TYPES = frozenset(
         "location-switched",
     }
 )
+_OPENCODE_V2_CONTROL_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "idle": ("outcome", "error"),
+    "agent-switched": ("agent",),
+    "model-switched": ("model",),
+    "location-switched": ("location",),
+}
 
 
-def _is_opencode_export_msg(msg: Any) -> bool:
+def _has_opencode_timestamp(val: Any) -> bool:
+    if val is None or isinstance(val, bool) or (isinstance(val, (int, float)) and val <= 0):
+        return False
+    return bool(normalize_timestamp(val, fallback=""))
+
+
+def is_opencode_v1_message(msg: Any) -> bool:
+    """Return ``True`` when ``msg`` resembles an OpenCode v1 ``{info, parts}`` message."""
     if not isinstance(msg, Mapping):
         return False
-    m_info = msg.get("info")
-    if isinstance(m_info, Mapping) and isinstance(msg.get("parts"), list):
-        mid = str(m_info.get("id") or "")
-        return m_info.get("role") in ("user", "assistant") and (
-            any(k in m_info for k in ("sessionID", "modelID", "providerID"))
-            or (mid.startswith("msg_") and len(mid) > 4)
-        )
-    mid = str(msg.get("id") or "")
-    t_obj = msg.get("time")
-    return (
-        mid.startswith("msg_")
-        and len(mid) > 4
-        and msg.get("type") in _OPENCODE_V2_MSG_TYPES
-        and isinstance(t_obj, Mapping)
-        and bool(t_obj.get("created"))
-    )
+    info, parts = msg.get("info"), msg.get("parts")
+    if not isinstance(info, Mapping) or not isinstance(parts, list):
+        return False
+    if info.get("role") not in ("user", "assistant"):
+        return False
+    if any(k in info for k in ("sessionID", "modelID", "providerID")):
+        return True
+    msg_id = str(info.get("id") or "")
+    return msg_id.startswith("msg_") and len(msg_id) > 4
+
+
+def is_opencode_v2_message(msg: Any) -> bool:
+    """Return ``True`` when ``msg`` resembles an OpenCode v2 ``SessionMessage`` record."""
+    if not isinstance(msg, Mapping):
+        return False
+    mtype = msg.get("type")
+    if not isinstance(mtype, str) or mtype not in OPENCODE_V2_MESSAGE_TYPES:
+        return False
+    msg_id = str(msg.get("id") or "")
+    time_obj = msg.get("time")
+    has_oc_time = isinstance(time_obj, Mapping) and _has_opencode_timestamp(time_obj.get("created"))
+    if msg_id.startswith("msg_") and len(msg_id) > 4 and has_oc_time:
+        return True
+    if (
+        mtype == "assistant"
+        and isinstance(msg.get("model"), Mapping)
+        and "providerID" in msg["model"]
+        and isinstance(msg.get("content"), list)
+    ):
+        return True
+    req_keys = _OPENCODE_V2_CONTROL_REQUIRED_KEYS.get(mtype)
+    return bool(req_keys and has_oc_time and any(k in msg for k in req_keys))
 
 
 def is_opencode_export_shape(obj: Mapping[str, Any]) -> bool:
@@ -599,14 +628,24 @@ def is_opencode_export_shape(obj: Mapping[str, Any]) -> bool:
     if not isinstance(info, Mapping) or not isinstance(messages, list):
         return False
     sid = str(info.get("id") or "")
-    if sid.startswith("ses_") and len(sid) > 4:
+    has_ses_id = sid.startswith("ses_") and len(sid) > 4
+    time_obj = info.get("time")
+    has_info_shape = (
+        ("projectID" in info or "directory" in info or isinstance(info.get("location"), Mapping))
+        and isinstance(time_obj, Mapping)
+        and _has_opencode_timestamp(time_obj.get("created"))
+    )
+    if has_ses_id and (has_info_shape or not messages):
         return True
-    return any(_is_opencode_export_msg(m) for m in messages[:8])
+    if any(is_opencode_v1_message(m) or is_opencode_v2_message(m) for m in messages[:8]):
+        return True
+    return has_info_shape and any(k in info for k in ("slug", "tokens", "cost"))
 
 
 __all__ = [
     "CANONICAL_SEMANTIC_KEYS",
     "EPOCH_ISO",
+    "OPENCODE_V2_MESSAGE_TYPES",
     "UUID_FULL_RE",
     "classify_file_scope",
     "compute_unified_diff",
@@ -616,6 +655,8 @@ __all__ = [
     "format_iso",
     "infer_canonical_type",
     "is_opencode_export_shape",
+    "is_opencode_v1_message",
+    "is_opencode_v2_message",
     "normalize_timestamp",
     "ns_to_rfc3339",
     "parse_codex_apply_patch",

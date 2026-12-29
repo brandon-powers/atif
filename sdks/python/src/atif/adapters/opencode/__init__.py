@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
 
 from atif._version import __version__
@@ -112,8 +113,6 @@ class OpenCodeAdapter:
 
     def open(self, location: PathLike | None = None) -> AbstractContextManager[StoreSession]:
         """Open a read-only SQLite :class:`StoreSession` for ``opencode.db`` discovery."""
-        from pathlib import Path
-
         explicit_file = location is not None and Path(location).expanduser().is_file()
         session = OpenCodeStoreSession(
             resolve_opencode_db_paths(location, self.default_locations),

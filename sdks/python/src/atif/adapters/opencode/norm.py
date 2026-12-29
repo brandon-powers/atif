@@ -17,8 +17,10 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Mapping, Sequence
-from typing import Any, TypeGuard
+from typing import Any
 
 from atif.adapters._common._helpers import first_present, safe_optional_int
 from atif.adapters._common.normalize import (
@@ -30,6 +32,15 @@ from atif.adapters._common.normalize import (
 _SHUTDOWN_CANCEL_PHRASES = (
     "cancelled because the location shut down",
     "canceled because the location shut down",
+)
+_APPROVAL_TIMEOUT_PHRASES = ("timed out", "timeout", "time out")
+_PERMISSION_WORD_RE = re.compile(r"\bpermission\b")
+_ABORTED_MSG_RE = re.compile(
+    r"\b(?:(?:user|request|operation|session|message|turn|execution|task)\s+"
+    r"(?:was\s+)?(?:aborted|cancell?ed)(?!\s+with\s+exit\s+code)"
+    r"|(?:aborted|cancell?ed)\s+by\s+(?:the\s+)?user"
+    r"|user\s+cancell?ed"
+    r"|interrupted\s+by\s+(?:the\s+)?user)\b"
 )
 _POLICY_DENIAL_CODES = frozenset(
     {
@@ -50,7 +61,6 @@ _APPROVAL_TIMEOUT_CODES = frozenset(
 _POLICY_DENIAL_PHRASES = (
     "blocked by permission",
     "permission rule",
-    "permission denied:",
     "denied by policy",
     "denied by rule",
     "not allowed by permission",
@@ -103,11 +113,18 @@ _OUTCOME_MAP = {
 }
 
 
-def _is_seq(val: Any) -> TypeGuard[Sequence[Any]]:
-    return isinstance(val, Sequence) and not isinstance(val, (str, bytes))
+def as_mapping(val: Any) -> Mapping[str, Any]:
+    """Return ``val`` if it is a mapping, else an empty dict."""
+    return val if isinstance(val, Mapping) else {}
 
 
-def _nn_opt_int(val: Any) -> int | None:
+def as_seq(val: Any) -> Sequence[Any]:
+    """Return ``val`` if it is a non-string/bytes sequence, else an empty tuple."""
+    return val if isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)) else ()
+
+
+def nn_opt_int(val: Any) -> int | None:
+    """Parse ``val`` as an optional non-negative integer."""
     parsed = safe_optional_int(val)
     return max(0, parsed) if parsed is not None else None
 
@@ -139,26 +156,27 @@ def extract_opencode_metrics(
     if isinstance(tokens, Mapping) and tokens:
         cache = tokens.get("cache")
         inp, out, reas = (
-            _nn_opt_int(tokens.get("input")),
-            _nn_opt_int(tokens.get("output")),
-            _nn_opt_int(tokens.get("reasoning")),
+            nn_opt_int(tokens.get("input")),
+            nn_opt_int(tokens.get("output")),
+            nn_opt_int(tokens.get("reasoning")),
         )
-        cr = _nn_opt_int(
+        cr = nn_opt_int(
             cache.get("read") if isinstance(cache, Mapping) else tokens.get("cache_read")
         )
-        cw = _nn_opt_int(
+        cw = nn_opt_int(
             cache.get("write") if isinstance(cache, Mapping) else tokens.get("cache_write")
         )
         raw_total = safe_optional_int(tokens.get("total"))
         if any(v is not None for v in (inp, out, reas, cr, cw)):
-            # TokenUsage.total() sums disjoint parts; legacy inclusive payloads set total == in+out.
-            inclusive = (
-                raw_total is not None
-                and inp is not None
-                and out is not None
-                and raw_total == inp + out
-                and ((cr or 0) + (cw or 0) > 0 or (reas or 0) > 0)
-            )
+            cache_tot, reas_tot = (cr or 0) + (cw or 0), reas or 0
+            add_cache = add_reas = True
+            if raw_total is not None and inp is not None and out is not None:
+                if raw_total == inp + out and (cache_tot > 0 or reas_tot > 0):
+                    add_cache = add_reas = False
+                elif reas_tot > 0 and raw_total == inp + out + cache_tot:
+                    add_reas = False
+                elif cache_tot > 0 and raw_total == inp + out + reas_tot:
+                    add_cache = False
             metrics.update(
                 normalize_token_metrics(
                     inp,
@@ -166,8 +184,8 @@ def extract_opencode_metrics(
                     cache_read=cr if cr else None,
                     cache_write=cw if cw else None,
                     reasoning=reas if reas else None,
-                    additive_cache=not inclusive,
-                    additive_reasoning=not inclusive,
+                    additive_cache=add_cache,
+                    additive_reasoning=add_reas,
                 )
             )
     if (parsed_cost := parse_non_negative_float(cost)) is not None:
@@ -176,7 +194,7 @@ def extract_opencode_metrics(
         ("duration_ms", duration_ms),
         ("time_to_first_token_ms", time_to_first_token_ms),
     ):
-        if val is not None and val >= 0.0:
+        if val is not None and math.isfinite(val) and val >= 0.0:
             metrics[key] = round(val, 3)
     if retry_count is not None and retry_count > 0:
         metrics["retry_count"] = retry_count
@@ -209,10 +227,12 @@ def normalize_stop_reason(
 
 def normalize_error_info(raw_error: Any) -> dict[str, Any] | None:
     """Convert an OpenCode V2 ``SessionError``, V1 error, or string into ``ErrorInfo``."""
-    if raw_error is None:
+    if raw_error is None or isinstance(raw_error, bool):
         return None
     if isinstance(raw_error, Mapping):
-        err_type = str(raw_error.get("type") or raw_error.get("name") or "").strip()
+        err_type = str(
+            raw_error.get("type") or raw_error.get("name") or raw_error.get("code") or ""
+        ).strip()
         msg = str(raw_error.get("message") or "").strip()
         if not msg and isinstance(raw_error.get("data"), Mapping):
             msg = str(raw_error["data"].get("message") or "").strip()
@@ -241,19 +261,30 @@ def classify_tool_error(
     if any(p in msg_low for p in _SHUTDOWN_CANCEL_PHRASES):
         return True, error_info, None
 
-    is_policy = any(p in msg_low for p in _POLICY_DENIAL_PHRASES)
+    is_policy = any(p in msg_low for p in _POLICY_DENIAL_PHRASES) or (
+        msg_low.startswith("permission denied:")
+        and not any(e in msg_low for e in ("eacces", "eperm"))
+    )
+    allow_phrases = (
+        not code
+        or code in ("error", "permission.rejected", "aborted")
+        or code.startswith(("permission.", "approval."))
+    )
     decision = authority = None
     if code in _APPROVAL_TIMEOUT_CODES or (
-        "permission" in msg_low and "tim" in msg_low and "out" in msg_low
+        allow_phrases
+        and _PERMISSION_WORD_RE.search(msg_low)
+        and "file permission" not in msg_low
+        and any(p in msg_low for p in _APPROVAL_TIMEOUT_PHRASES)
     ):
         decision, authority = "timeout", "user"
-    elif code in _POLICY_DENIAL_CODES or is_policy:
+    elif code in _POLICY_DENIAL_CODES or (allow_phrases and is_policy):
         decision, authority = "rejected", "policy"
     elif (
         code in _USER_DENIAL_CODES
         or code == "permission.rejected"
-        or any(p in msg_low for p in _USER_DENIAL_PHRASES)
-        or (code == "aborted" and "permission" in msg_low)
+        or (allow_phrases and any(p in msg_low for p in _USER_DENIAL_PHRASES))
+        or (code == "aborted" and _PERMISSION_WORD_RE.search(msg_low))
     ):
         decision, authority = "rejected", "user"
 
@@ -272,9 +303,12 @@ def is_aborted_error(raw_error: Any) -> bool:
     info = normalize_error_info(raw_error)
     if info is None:
         return False
-    code, msg = str(info.get("code") or "").lower(), str(info.get("message") or "").lower()
-    return code in ("aborted", "messageabortederror", "cancelled", "canceled") or (
-        "interrupted" in msg or "aborted" in msg
+    code, msg = str(info.get("code") or "").lower(), str(info.get("message") or "").strip().lower()
+    return (
+        code in ("aborted", "messageabortederror", "cancelled", "canceled")
+        or msg in ("aborted", "abort")
+        or msg.startswith(("aborted:", "aborted "))
+        or bool(_ABORTED_MSG_RE.search(msg))
     )
 
 
@@ -327,13 +361,13 @@ def convert_opencode_file_part(item: Mapping[str, Any]) -> dict[str, Any] | None
         raw_data = item["data"].strip()
         uri = (
             raw_data
-            if raw_data.startswith("data:")
+            if raw_data.lower().startswith("data:")
             else f"data:{explicit_mime or 'application/octet-stream'};base64,{raw_data}"
         )
     if not uri:
         return None
     mime = explicit_mime or (
-        data_uri_mime(uri) if uri.startswith("data:") else "application/octet-stream"
+        data_uri_mime(uri) if uri.lower().startswith("data:") else "application/octet-stream"
     )
     src: dict[str, Any] = {"uri": uri, "media_type": mime}
     if isinstance(fname := (item.get("filename") or item.get("name")), str) and fname.strip():
@@ -345,31 +379,27 @@ def extract_tool_output_parts(state: Mapping[str, Any]) -> tuple[list[dict[str, 
     """Extract ATIF ``Action.output`` content parts and concatenated plain text from tool state."""
     parts: list[dict[str, Any]] = []
     texts: list[str] = []
-    raw_content = state.get("content")
-    if not _is_seq(raw_content):
+    raw_content = as_seq(state.get("content"))
+    if not raw_content:
         meta = unwrap_tool_metadata(
             state.get("metadata") if isinstance(state.get("metadata"), Mapping) else None
         )
-        raw_content = meta.get("content") if isinstance(meta, Mapping) else None
-    if _is_seq(raw_content):
-        for item in raw_content:
-            if not isinstance(item, Mapping):
-                continue
-            itype = str(item.get("type") or "").lower()
-            if itype == "text" and isinstance(item.get("text"), str) and item["text"]:
-                parts.append({"type": "text", "text": item["text"]})
-                texts.append(item["text"])
-            elif itype == "file" and (conv := convert_opencode_file_part(item)) is not None:
-                parts.append(conv)
+        raw_content = as_seq(meta.get("content")) if isinstance(meta, Mapping) else ()
+    for item in raw_content:
+        if not isinstance(item, Mapping):
+            continue
+        itype = str(item.get("type") or "").lower()
+        if itype == "text" and isinstance(item.get("text"), str) and item["text"]:
+            parts.append({"type": "text", "text": item["text"]})
+            texts.append(item["text"])
+        elif itype == "file" and (conv := convert_opencode_file_part(item)) is not None:
+            parts.append(conv)
     if not parts and isinstance(state.get("output"), str) and state["output"]:
         parts.append({"type": "text", "text": state["output"]})
         texts.append(state["output"])
-    if _is_seq(attachments := state.get("attachments")):
-        parts.extend(
-            conv
-            for att in attachments
-            if isinstance(att, Mapping) and (conv := convert_opencode_file_part(att)) is not None
-        )
+    for att in as_seq(state.get("attachments")):
+        if isinstance(att, Mapping) and (conv := convert_opencode_file_part(att)) is not None:
+            parts.append(conv)
     return parts, "\n".join(texts)
 
 
@@ -396,18 +426,14 @@ def extract_model_tuple(raw: Any) -> tuple[str, str, str]:
     )
 
 
-def build_environment(
-    cwd: str, *, vcs: Mapping[str, Any] | None = None, root_dir: str = ""
-) -> dict[str, Any] | None:
+def build_environment(cwd: str, *, vcs: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     env: dict[str, Any] = {"cwd": cwd} if cwd else {}
     vcs_info: dict[str, Any] = {}
     if isinstance(vcs, Mapping):
         if sys_name := str(vcs.get("system") or "").strip().lower():
             vcs_info["system"] = sys_name if sys_name in _VCS_SYSTEMS else "other"
-        if vcs.get("root_dir"):
-            vcs_info["root_dir"] = str(vcs["root_dir"]).strip()
-    if root_dir and vcs_info and "root_dir" not in vcs_info:
-        vcs_info["root_dir"] = root_dir
+        if root_dir := str(vcs.get("root_dir") or "").strip():
+            vcs_info["root_dir"] = root_dir
     if vcs_info:
         env["vcs"] = vcs_info
     return env or None
@@ -424,6 +450,8 @@ def terminal_status_for_error(raw_error: Any) -> str:
 
 
 __all__ = [
+    "as_mapping",
+    "as_seq",
     "build_environment",
     "build_model_meta",
     "classify_tool_error",
@@ -435,6 +463,7 @@ __all__ = [
     "is_aborted_error",
     "is_context_overflow_error",
     "map_outcome_status",
+    "nn_opt_int",
     "normalize_error_info",
     "normalize_stop_reason",
     "terminal_status_for_error",

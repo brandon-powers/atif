@@ -30,6 +30,8 @@ from .builder import (
     duration_ms_from_iso,
 )
 from .norm import (
+    as_mapping,
+    as_seq,
     convert_opencode_file_part,
     extract_model_tuple,
     extract_opencode_metrics,
@@ -38,7 +40,7 @@ from .norm import (
     terminal_status_for_error,
 )
 from .parser import OpenCodeSessionPayload, parse_opencode_stream
-from .turn_state import _TurnAccumulator, append_text_part, as_mapping, as_seq
+from .turn_state import _TurnAccumulator, append_text_part
 
 
 def _turn_time_bounds(
@@ -90,7 +92,15 @@ def _translate_v2_shell(
         synth_state["metadata"] = {"exit": ec}
     if shell_status == "running":
         synth_state["status"] = "running"
-    elif shell_status in ("timeout", "killed", "error", "failed"):
+    elif shell_status in (
+        "timeout",
+        "killed",
+        "error",
+        "failed",
+        "aborted",
+        "cancelled",
+        "canceled",
+    ):
         synth_state["status"] = "error"
         synth_state["error"] = {"type": shell_status, "message": f"Shell command {shell_status}"}
     else:
@@ -112,7 +122,7 @@ def _translate_v2_shell(
     }
     if ts:
         step["start_time"] = ts
-    builder.last_idle_outcome = None
+    builder.last_idle_outcome = builder.terminal_status = builder.terminal_error = None
     builder.emit("oc-shell-step", ts, step=step)
     if comp_patch is not None:
         builder.emit("oc-shell-res", comp_ts, action=comp_patch)
@@ -128,7 +138,7 @@ def _translate_v2_messages(
 
         if mtype == "user":
             builder.ensure_header(ts)
-            builder.last_idle_outcome = None
+            builder.last_idle_outcome = builder.terminal_status = builder.terminal_error = None
             content: list[dict[str, Any]] = []
             if isinstance(msg.get("text"), str) and msg["text"]:
                 content.append({"type": "text", "text": msg["text"]})
@@ -142,12 +152,17 @@ def _translate_v2_messages(
             mid, pid, var = extract_model_tuple(msg.get("model"))
             role = str(msg.get("agent") or "").strip()
             builder.ensure_header(ts, model_id=mid, provider_id=pid, variant=var, agent_role=role)
-            builder.last_idle_outcome = None
             acc = _TurnAccumulator()
             for item in as_seq(msg.get("content")):
                 if isinstance(item, Mapping):
                     acc.add_part(builder, item, ts)
             raw_err = msg.get("error")
+            raw_retry = safe_optional_int(as_mapping(msg.get("retry")).get("attempt"))
+            retry_count = (
+                (raw_retry if raw_retry is not None and raw_retry > 0 else None)
+                or acc.retry_count
+                or None
+            )
             # Note: V2 `completed - created` spans the assistant turn including tool wall time.
             metrics = extract_opencode_metrics(
                 as_mapping(msg.get("tokens")) or None,
@@ -158,14 +173,13 @@ def _translate_v2_messages(
                 time_to_first_token_ms=duration_ms_from_epoch(
                     time_obj.get("created"), time_obj.get("firstToken")
                 ),
-                retry_count=safe_optional_int(as_mapping(msg.get("retry")).get("attempt"))
-                or acc.retry_count
-                or None,
+                retry_count=retry_count,
             )
+            end_ts = builder.observe_ts(time_obj.get("completed")) or ts
             builder.emit_agent_step(
                 acc,
                 start_ts=ts,
-                end_ts=clamp_end_time(ts, builder.observe_ts(time_obj.get("completed")) or ts),
+                end_ts=end_ts,
                 role=role,
                 model_tuple=(mid, pid, var),
                 finish=msg.get("finish"),
@@ -173,7 +187,12 @@ def _translate_v2_messages(
                 raw_error=raw_err,
                 metrics=metrics,
                 response_id=str(msg.get("id") or ""),
+                extensions={OPENCODE_EXT_NAMESPACE: {"patches": acc.patches}}
+                if acc.patches
+                else None,
             )
+            for comp_trigger, comp_ts in acc.deferred_compactions:
+                builder.emit_compaction(end_ts or comp_ts or ts, trigger=comp_trigger)
         elif mtype in ("system", "synthetic", "skill"):
             if not (text := str(msg.get("text") or "")).strip():
                 continue
@@ -209,7 +228,7 @@ def _translate_v2_messages(
             if comp_status == "running":
                 continue
             builder.ensure_header(ts)
-            failed = comp_status == "failed"
+            failed = comp_status in ("failed", "aborted", "cancelled", "canceled")
             builder.emit_compaction(
                 ts,
                 trigger="manual"
@@ -224,15 +243,30 @@ def _translate_v2_messages(
             )
         elif mtype == "idle":
             mapped = map_outcome_status(msg.get("outcome"))
-            if mapped:
-                builder.last_idle_outcome = mapped
             raw_idle_err = msg.get("error")
-            if raw_idle_err and (err := normalize_error_info(raw_idle_err)):
-                builder.terminal_error = err
-                if not mapped:
-                    builder.terminal_status = terminal_status_for_error(raw_idle_err)
-            elif mapped:
+            idle_err = normalize_error_info(raw_idle_err) if raw_idle_err else None
+            if mapped == "completed":
+                builder.last_idle_outcome = "completed"
                 builder.terminal_status = builder.terminal_error = None
+            elif idle_err is not None:
+                builder.terminal_error = idle_err
+                err_status = terminal_status_for_error(raw_idle_err)
+                if mapped == "cancelled":
+                    builder.last_idle_outcome = mapped
+                elif err_status in ("context_limit", "cancelled") or not mapped:
+                    builder.terminal_status = err_status
+                    builder.last_idle_outcome = (
+                        None if err_status == "context_limit" else err_status
+                    )
+                else:
+                    builder.last_idle_outcome = mapped
+            elif mapped:
+                if mapped == "failed" and builder.terminal_status == "context_limit":
+                    builder.last_idle_outcome = None
+                else:
+                    if mapped != "failed":
+                        builder.terminal_error = None
+                    builder.last_idle_outcome = mapped
         elif mtype == "agent-switched" and (new_agent := str(msg.get("agent") or "").strip()):
             builder.ensure_header(ts, agent_role=new_agent)
         elif mtype == "model-switched":
@@ -258,6 +292,7 @@ def _translate_v1_messages(
 
         if role == "user":
             builder.ensure_header(ts, cwd=msg_cwd)
+            builder.last_idle_outcome = builder.terminal_status = builder.terminal_error = None
             content: list[dict[str, Any]] = []
             deferred_compactions: list[str] = []
             for p in parts:
@@ -329,7 +364,7 @@ def _translate_v1_messages(
         raw_msg_err = info.get("error")
         msg_err = normalize_error_info(raw_msg_err)
         has_sf_tokens = any(
-            sf is not None and isinstance(sf.get("tokens"), Mapping) for _, sf in turns
+            sf is not None and bool(as_mapping(sf.get("tokens"))) for _, sf in turns
         )
         has_sf_cost = any(sf is not None and sf.get("cost") is not None for _, sf in turns)
         msg_id = str(info.get("id") or "").strip()
@@ -346,8 +381,6 @@ def _translate_v1_messages(
                 if turn_idx == 0
                 else (earliest_start or prev_turn_end_ts or ts)
             )
-            if turn_end_ts:
-                turn_end_ts = clamp_end_time(step_ts, turn_end_ts)
 
             acc = _TurnAccumulator()
             for p in turn_parts:
@@ -368,17 +401,22 @@ def _translate_v1_messages(
                 if is_last and len(turns) == 1
                 else None
             )
+            turn_finish = (
+                step_finish.get("reason")
+                if step_finish and step_finish.get("reason")
+                else (
+                    info.get("finish")
+                    if is_last
+                    else ("completed" if (acc.has_content() and not acc.actions) else None)
+                )
+            )
             builder.emit_agent_step(
                 acc,
                 start_ts=step_ts,
                 end_ts=turn_end_ts,
                 role=agent_role,
                 model_tuple=(mid, pid, var),
-                finish=(
-                    step_finish.get("reason")
-                    if step_finish and step_finish.get("reason")
-                    else (info.get("finish") if is_last else None)
-                ),
+                finish=turn_finish,
                 err_info=msg_err if is_last else None,
                 raw_error=raw_msg_err if is_last else None,
                 metrics=extract_opencode_metrics(
@@ -415,15 +453,24 @@ def _translate_run_json_events(
         raw_error: Any = None,
     ) -> None:
         nonlocal acc, turn_start_ts
-        if not acc.has_content() and err_info is None and tokens is None and cost is None:
+        if (
+            not acc.has_content()
+            and err_info is None
+            and tokens is None
+            and cost is None
+            and not finish_reason
+        ):
             return
         start_ts = turn_start_ts or end_ts
         builder.ensure_header(start_ts)
-        eff_end = clamp_end_time(start_ts, end_ts) if end_ts else ""
+        eff_start = start_ts or builder.max_ts
+        eff_end = clamp_end_time(eff_start, end_ts) if end_ts else ""
         metrics = extract_opencode_metrics(
             tokens,
             cost=cost,
-            duration_ms=duration_ms_from_iso(start_ts, eff_end) if (start_ts and eff_end) else None,
+            duration_ms=duration_ms_from_iso(eff_start, eff_end)
+            if (eff_start and eff_end)
+            else None,
             retry_count=acc.retry_count or None,
         )
         builder.emit_agent_step(
@@ -438,6 +485,12 @@ def _translate_run_json_events(
         )
         acc, turn_start_ts = _TurnAccumulator(), ""
 
+    def _close_superseded_turn(ts: str) -> None:
+        if acc.has_content():
+            _flush_turn(finish_reason="completed" if not acc.actions else None, end_ts=ts)
+        else:
+            acc.retry_count = 0
+
     for ev in raw_events:
         etype = str(ev.get("type") or "").lower()
         ts = builder.observe_ts(ev.get("timestamp"))
@@ -445,13 +498,12 @@ def _translate_run_json_events(
         msg_id = str(part.get("messageID") or ev.get("messageID") or "").strip()
 
         if etype == "step_start":
-            if acc.has_content():
-                _flush_turn(end_ts=ts)
+            _close_superseded_turn(ts)
             current_msg_id, turn_start_ts = msg_id or current_msg_id, ts
             builder.ensure_header(ts)
             continue
-        if msg_id and current_msg_id and msg_id != current_msg_id and acc.has_content():
-            _flush_turn(end_ts=ts)
+        if msg_id and current_msg_id and msg_id != current_msg_id:
+            _close_superseded_turn(ts)
             current_msg_id, turn_start_ts = msg_id, ts
         turn_start_ts = turn_start_ts or ts
         current_msg_id = current_msg_id or msg_id or None
@@ -478,13 +530,20 @@ def _translate_run_json_events(
                 builder.ensure_header(ts)
                 builder.terminal_status = terminal_status_for_error(raw_err)
                 builder.terminal_error = err_info
+                acc.retry_count = 0
+                current_msg_id, turn_start_ts = None, ""
                 err_content = (
                     [{"type": "text", "text": str(err_info["message"])}]
                     if err_info.get("message")
                     else None
                 )
                 builder.emit_instant_step(
-                    "oc-error", ts, source="system", content=err_content, error=err_info
+                    "oc-error",
+                    ts,
+                    source="system",
+                    content=err_content,
+                    error=err_info,
+                    stop_reason="errored",
                 )
 
     if acc.has_content():

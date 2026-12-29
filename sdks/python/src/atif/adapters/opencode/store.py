@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import warnings
@@ -111,7 +112,7 @@ def _is_readonly_fs_error(exc: sqlite3.OperationalError) -> bool:
 
 
 def _open_ro_conn(uri: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_SEC)
+    conn = sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_SEC, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
         conn.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
@@ -157,7 +158,13 @@ def _qi(name: str) -> str:
 
 def _epoch_ms_to_sec(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-        return float(val) / 1000.0 if abs(float(val)) >= 100_000_000_000 else float(val)
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None
+        if not math.isfinite(fval):
+            return None
+        return fval / 1000.0 if fval >= 100_000_000_000 else fval
     return None
 
 
@@ -241,6 +248,7 @@ class OpenCodeStoreSession:
         self._tables: dict[str, set[str]] = {}
         self._columns: dict[tuple[str, str], set[str]] = {}
         self._session_index: dict[str, tuple[str, str]] = {}
+        self._allowed_keys: frozenset[str] | None = None
 
     def _get_conn(self, db_key: str) -> tuple[sqlite3.Connection, set[str]]:
         conn, tables = self._conns.get(db_key), self._tables.get(db_key)
@@ -283,8 +291,13 @@ class OpenCodeStoreSession:
                 continue
             for spec in _SCHEMA_SPECS:
                 if spec[1] in tables and spec[2] in tables:
-                    with suppress(sqlite3.Error):
+                    try:
                         self._discover_schema(conn, db_key, tables, spec, best)
+                    except sqlite3.Error as exc:
+                        if self._explicit_single_db:
+                            raise ValueError(
+                                f"Failed to read OpenCode SQLite database {db_path}: {exc}"
+                            ) from exc
         self._session_index = {sid: (k, s) for sid, (_, _, k, s) in best.items()}
         refs = [ref for _, ref, _, _ in best.values()]
         refs.sort(key=lambda r: (r.modified_at or 0.0, r.session_id), reverse=True)
@@ -298,25 +311,36 @@ class OpenCodeStoreSession:
         spec: tuple[Any, ...],
         best: dict[str, tuple[tuple[float, int], SessionRef, str, str]],
     ) -> None:
-        schema, sess_tbl, msg_tbl, part_tbl, req_msg_cols, _, desired_cols, _ = spec
-        if not req_msg_cols.issubset(self._get_columns(conn, db_key, msg_tbl)):
+        schema, sess_tbl, msg_tbl, part_tbl, req_msg_cols, req_part_cols, desired_cols, _ = spec
+        msg_cols = self._get_columns(conn, db_key, msg_tbl)
+        if not req_msg_cols.issubset(msg_cols):
             return
         sess_cols = self._get_columns(conn, db_key, sess_tbl)
         wanted = [c for c in desired_cols if c in sess_cols]
         if "id" not in wanted:
             return
         rk = set(wanted)
-        has_parts = part_tbl in tables and "session_id" in self._get_columns(conn, db_key, part_tbl)
-        part_sql = (
-            f", (SELECT COUNT(*) FROM {_qi(part_tbl)} p WHERE p.session_id = s.id) AS _part_count"
-            if has_parts
-            else ""
-        )
-        query = (
-            f"SELECT {', '.join(f's.{_qi(c)}' for c in wanted)}, "
-            f"(SELECT COUNT(*) FROM {_qi(msg_tbl)} m WHERE m.session_id = s.id) AS _msg_count"
-            f"{part_sql} FROM {_qi(sess_tbl)} s"
-        )
+        part_cols = self._get_columns(conn, db_key, part_tbl) if part_tbl in tables else set()
+        has_parts = req_part_cols.issubset(part_cols)
+        has_msg_upd = "time_updated" in msg_cols
+        has_part_upd = has_parts and "time_updated" in part_cols
+
+        select_cols = [*(f"s.{_qi(c)}" for c in wanted)]
+        joins: list[str] = []
+        agg_specs = [(msg_tbl, "m", "_msg", has_msg_upd)]
+        if has_parts:
+            agg_specs.append((part_tbl, "p", "_part", has_part_upd))
+        for tbl, alias, prefix, has_upd in agg_specs:
+            select_cols.append(f"COALESCE({alias}.cnt, 0) AS {prefix}_count")
+            upd_agg = ""
+            if has_upd:
+                select_cols.append(f"COALESCE({alias}.max_upd, 0) AS {prefix}_max_upd")
+                upd_agg = ", MAX(time_updated) AS max_upd"
+            joins.append(
+                f"LEFT JOIN (SELECT session_id, COUNT(*) AS cnt{upd_agg} "
+                f"FROM {_qi(tbl)} GROUP BY session_id) {alias} ON {alias}.session_id = s.id"
+            )
+        query = f"SELECT {', '.join(select_cols)} FROM {_qi(sess_tbl)} s {' '.join(joins)}"
         schema_rank = 2 if schema == "v2" else 1
         for row in conn.execute(query).fetchall():
             sid = str(row["id"] or "").strip()
@@ -339,13 +363,18 @@ class OpenCodeStoreSession:
                 str(row["parent_id"]).strip() if "parent_id" in rk and row["parent_id"] else None
             )
             part_count = int(row["_part_count"] or 0) if has_parts else 0
+            msg_max_upd = row["_msg_max_upd"] if has_msg_upd else 0
+            part_max_upd = row["_part_max_upd"] if has_part_upd else 0
             best[sid] = (
                 rank,
                 SessionRef(
                     session_id=sid,
                     agent=self._agent,
                     parent_session_id=parent_id,
-                    etag=f"{schema}:{t_upd or 0}:{int(row['_msg_count'] or 0)}:{part_count}",
+                    etag=(
+                        f"{schema}:{t_upd or 0}:{int(row['_msg_count'] or 0)}:"
+                        f"{part_count}:{msg_max_upd or 0}:{part_max_upd or 0}"
+                    ),
                     modified_at=mod,
                     size=None,
                     path=None,
@@ -433,63 +462,86 @@ class OpenCodeStoreSession:
         spec = _SPEC_BY_SCHEMA[schema]
         _, _, msg_tbl, part_tbl, req_msg_cols, req_part_cols, _, _ = spec
         is_v2 = schema == "v2"
-        info = self._load_session_info(conn, db_key, session_id, spec)
-        msg_cols = self._get_columns(conn, db_key, msg_tbl) if msg_tbl in tables else set()
-        if not req_msg_cols.issubset(msg_cols):
-            raise FileNotFoundError(
-                f"OpenCode {schema.upper()} {msg_tbl} missing required columns for {session_id!r}."
-            )
+        started_tx = False
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+            started_tx = True
+        try:
+            info = self._load_session_info(conn, db_key, session_id, spec)
+            msg_cols = self._get_columns(conn, db_key, msg_tbl) if msg_tbl in tables else set()
+            if not req_msg_cols.issubset(msg_cols):
+                raise FileNotFoundError(
+                    f"OpenCode {schema.upper()} {msg_tbl} missing required columns "
+                    f"for {session_id!r}."
+                )
 
-        parts_by_msg: dict[str, list[dict[str, Any]]] = {}
-        if part_tbl in tables and req_part_cols.issubset(self._get_columns(conn, db_key, part_tbl)):
-            part_sql = (
-                "SELECT message_id, ordinal, data FROM session_part "
-                "WHERE session_id = ? ORDER BY message_id ASC, ordinal ASC"
+            parts_by_msg: dict[str, list[dict[str, Any]]] = {}
+            if part_tbl in tables and req_part_cols.issubset(
+                self._get_columns(conn, db_key, part_tbl)
+            ):
+                part_sql = (
+                    "SELECT message_id, ordinal, data FROM session_part "
+                    "WHERE session_id = ? ORDER BY message_id ASC, ordinal ASC"
+                    if is_v2
+                    else "SELECT id, message_id, data FROM part "
+                    "WHERE session_id = ? ORDER BY message_id ASC, id ASC"
+                )
+                for prow in conn.execute(part_sql, (session_id,)).fetchall():
+                    if not (pdict := _parse_json_dict(prow["data"])):
+                        continue
+                    if not is_v2:
+                        pdict.setdefault("id", str(prow["id"]))
+                        pdict.setdefault("messageID", str(prow["message_id"]))
+                        pdict.setdefault("sessionID", session_id)
+                    parts_by_msg.setdefault(str(prow["message_id"]), []).append(pdict)
+
+            order_col = "seq" if (is_v2 and "seq" in msg_cols) else "time_created"
+            msg_sql = (
+                f"SELECT id, type, time_created, data FROM session_message "
+                f"WHERE session_id = ? ORDER BY {order_col} ASC, id ASC"
                 if is_v2
-                else "SELECT id, message_id, data FROM part "
-                "WHERE session_id = ? ORDER BY message_id ASC, id ASC"
+                else "SELECT id, time_created, data FROM message "
+                "WHERE session_id = ? ORDER BY time_created ASC, id ASC"
             )
-            for prow in conn.execute(part_sql, (session_id,)).fetchall():
-                if not (pdict := _parse_json_dict(prow["data"])):
-                    continue
-                if not is_v2:
-                    pdict.setdefault("id", str(prow["id"]))
-                    pdict.setdefault("messageID", str(prow["message_id"]))
-                    pdict.setdefault("sessionID", session_id)
-                parts_by_msg.setdefault(str(prow["message_id"]), []).append(pdict)
-
-        order_col = "seq" if (is_v2 and "seq" in msg_cols) else "time_created"
-        msg_sql = (
-            f"SELECT id, type, time_created, data FROM session_message "
-            f"WHERE session_id = ? ORDER BY {order_col} ASC, id ASC"
-            if is_v2
-            else "SELECT id, time_created, data FROM message "
-            "WHERE session_id = ? ORDER BY time_created ASC, id ASC"
-        )
-        messages: list[dict[str, Any]] = []
-        for mrow in conn.execute(msg_sql, (session_id,)).fetchall():
-            mid, parsed = str(mrow["id"]), _parse_json_dict(mrow["data"])
-            if not isinstance(parsed.get("time"), Mapping) and mrow["time_created"] is not None:
-                parsed["time"] = {"created": mrow["time_created"]}
-            if is_v2:
-                parsed["id"], parsed["type"] = mid, (mtype := str(mrow["type"]))
-                if mtype == "assistant":
-                    inline = parsed.get("content")
-                    inline_list = (
-                        [dict(x) for x in inline if isinstance(x, Mapping)]
-                        if isinstance(inline, list)
-                        else []
+            messages: list[dict[str, Any]] = []
+            for mrow in conn.execute(msg_sql, (session_id,)).fetchall():
+                mid, parsed = str(mrow["id"]), _parse_json_dict(mrow["data"])
+                if mrow["time_created"] is not None:
+                    raw_time = parsed.get("time")
+                    if not isinstance(raw_time, Mapping):
+                        parsed["time"] = {"created": mrow["time_created"]}
+                    elif raw_time.get("created") is None:
+                        parsed["time"] = {**raw_time, "created": mrow["time_created"]}
+                if is_v2:
+                    mtype = (
+                        str(mrow["type"])
+                        if mrow["type"] is not None
+                        else str(parsed.get("type") or "")
                     )
-                    split = parts_by_msg.get(mid, [])
-                    parsed["content"] = [*split, *inline_list] if split else inline_list
-                messages.append(parsed)
-            else:
-                parsed.setdefault("id", mid)
-                parsed.setdefault("sessionID", session_id)
-                messages.append({"info": parsed, "parts": parts_by_msg.get(mid, [])})
+                    parsed["id"], parsed["type"] = mid, mtype
+                    if mtype == "assistant":
+                        inline = parsed.get("content")
+                        inline_list = (
+                            [dict(x) for x in inline if isinstance(x, Mapping)]
+                            if isinstance(inline, list)
+                            else []
+                        )
+                        split = parts_by_msg.get(mid, [])
+                        parsed["content"] = [*split, *inline_list] if split else inline_list
+                    messages.append(parsed)
+                else:
+                    parsed.setdefault("id", mid)
+                    parsed.setdefault("sessionID", session_id)
+                    messages.append({"info": parsed, "parts": parts_by_msg.get(mid, [])})
 
-        vcs = self._load_project_vcs(conn, db_key, tables, str(info.get("projectID") or ""))
-        return OpenCodeSessionPayload(schema_version=schema, info=info, messages=messages, vcs=vcs)
+            vcs = self._load_project_vcs(conn, db_key, tables, str(info.get("projectID") or ""))
+            return OpenCodeSessionPayload(
+                schema_version=schema, info=info, messages=messages, vcs=vcs
+            )
+        finally:
+            if started_tx and conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
 
     def iter_events(
         self, ref: SessionRef, *, options: ConvertOptions | None = None
@@ -500,8 +552,11 @@ class OpenCodeStoreSession:
         if target is None:
             extra = ref.extra if isinstance(ref.extra, Mapping) else {}
             db_hint, schema_hint = str(extra.get("db_path") or ""), str(extra.get("schema") or "")
-            allowed_keys = {str(p) for p in self._db_paths}
-            if db_hint and db_hint in allowed_keys and schema_hint in _SPEC_BY_SCHEMA:
+            if self._allowed_keys is None:
+                self._allowed_keys = frozenset(
+                    rp for p in self._db_paths if (rp := _safe_realpath(p)) is not None
+                )
+            if db_hint and db_hint in self._allowed_keys and schema_hint in _SPEC_BY_SCHEMA:
                 target = (db_hint, schema_hint)
             else:
                 self.discover()
@@ -527,6 +582,7 @@ class OpenCodeStoreSession:
         self._tables.clear()
         self._columns.clear()
         self._session_index.clear()
+        self._allowed_keys = None
 
 
 __all__ = ["OpenCodeStoreSession", "resolve_opencode_db_paths"]

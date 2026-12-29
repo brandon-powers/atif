@@ -17,23 +17,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from atif.adapters._common._helpers import safe_optional_int
 
 from .actions import normalize_opencode_action
+from .norm import as_mapping, as_seq
 
 if TYPE_CHECKING:
     from .builder import _OpenCodeEventBuilder
-
-
-def as_mapping(val: Any) -> Mapping[str, Any]:
-    return val if isinstance(val, Mapping) else {}
-
-
-def as_seq(val: Any) -> Sequence[Any]:
-    return val if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) else ()
 
 
 def append_text_part(parts: list[dict[str, Any]], text: str) -> None:
@@ -146,4 +139,4 @@ class _TurnAccumulator:
             )
 
 
-__all__ = ["_TurnAccumulator", "append_text_part", "as_mapping", "as_seq"]
+__all__ = ["_TurnAccumulator", "append_text_part"]
