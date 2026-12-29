@@ -17,13 +17,14 @@ OpenCode moved from JSON-folder storage (`v0.6.0`) to SQLite (`v1.2.0`) and intr
 | JSON-folder `storage/{session,message,part}` | Not this layout | Supported | Leftover trees skipped when a SQLite DB exists in the same data dir; readable via explicit `--in <storage/>` | Same |
 | SQLite `opencode.db` / `opencode-*.db` | No database | No database | SQLite `session` / `message` / `part` | SQLite `session_v2` / `session_message` / `session_part` / `blob` (`kv['migration.v1-v2']` filters migrated V1 rows) |
 | Session export JSON | No `export` command | V1 `{info, messages}` (`opencode export`) | V1 `{info, messages}` (`opencode export`) | V2 typed messages (`opencode session export`) |
-| `run --format json` NDJSON logs | No `--format json` | Supported | Supported | Supported |
+| `run --format json` NDJSON logs | No `--format json` | Supported; no user turn | Supported; no user turn | Supported; no user turn |
 | Raw `.db` stream convert | — | — | Use `atif sync --from opencode --in <db>` | Use `atif sync --from opencode --in <db>` |
 | Pre-0.6.0 slug layout [`project/<slug>/storage/session/{info,message,part}`](https://github.com/anomalyco/opencode/blob/v0.5.29/packages/opencode/src/session/index.ts) | Unsupported | Unsupported | Unsupported | Unsupported |
 
 Upstream storage milestones: [`v0.5.29`](https://github.com/anomalyco/opencode/blob/v0.5.29/packages/opencode/src/session/index.ts) (slug folders), [`v0.6.0`](https://github.com/anomalyco/opencode/blob/v0.6.0/packages/opencode/src/storage/storage.ts) (side-by-side `storage/session`, `storage/message`, `storage/part`), [`v1.2.0`](https://github.com/anomalyco/opencode/releases/tag/v1.2.0) (SQLite `opencode.db`), [`v1.19.6`](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/schema.ts) (V1 schema), and [`v2.6.7`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/sql.ts) (V2 schema).
 
 - **CLI version (`agent.version`):** V1 exports, V1 SQLite/folder sessions, and V2 SQLite sessions (`session_v2.version`) populate `agent.version`. V2 exports and `run --format json` logs omit the CLI version unless `--agent-version` is passed.
+- **`run --format json` logs:** Today's logs convert the events present in the log. Captured logs contain `step_start`, `reasoning`, `text`, `tool_use`, `step_finish`, and `error`, and no user event. Successful runs produce agent steps only. A failed run can produce a system error step. There is no user step. The log also omits model, working directory, and CLI version. `--model` and `ConvertOptions.model` can fill `agent.model`, and `--agent-version` can fill `agent.version`. Convert has no working-directory hint, so `environments[].cwd` stays absent.
 - **Token accounting:** Automatically distinguishes pre-`1.3.16` inclusive output token counts (reasoning counted inside `output`) from `1.3.16+` disjoint buckets.
 
 ## Store Discovery & Safety
@@ -77,6 +78,7 @@ adapters.convert("session.json", "session.atif.jsonl", from_format="opencode")
 
 ## Known Limitations
 
-- Pre-`0.6.0` slug-folder storage (`project/<slug>/storage/session/...`), Rust `cli-rs` preview builds, and upcoming top-level `user` run-json events ([`anomalyco/opencode#29997`](https://github.com/anomalyco/opencode/issues/29997)) are out of scope.
+- Current `opencode run --format json` logs omit the user turn. They also omit model, working directory, and CLI version unless model or version is supplied separately (`--model` / `--agent-version`). There is no convert flag for working directory. Successful runs convert agent activity only; a failed run can still emit a system error step.
+- Pre-`0.6.0` slug-folder storage (`project/<slug>/storage/session/...`) and Rust `cli-rs` preview builds are out of scope. A later top-level `user` run-json event is not mapped today: a `ses_` event with that shape is skipped during parse ([`anomalyco/opencode#29997`](https://github.com/anomalyco/opencode/issues/29997)).
 - Residual session-level costs not attached to a message (such as V2 title generation) are recorded in `trajectory.extensions["ai.opencode"]["unattributed_cost_usd"]` rather than fabricating a synthetic step.
 - See [Write an Adapter](/guides/writing-an-adapter) for the unified adapter protocol and all built-in harnesses.

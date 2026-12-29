@@ -34,7 +34,7 @@ Install `atif[adapters]` for zero-dependency event conversion, `atif[cli]` to in
 | `otel` | OpenTelemetry (OTLP JSON, JSONL, protobuf) | `import` | None (pass exported OTLP files directly) |
 
 <Note>
-  **OpenCode (`opencode`):** Convert portable `opencode session export` (v2), `opencode export` (v1), and `opencode run --format json` files with `atif convert`, or sync SQLite databases and pre-1.2 `storage/` trees with `atif sync --from opencode --in <db|storage/>`. See the [OpenCode Adapter guide](/guides/opencode) for the version compatibility matrix, store precedence (`$XDG_DATA_HOME`, `$OPENCODE_DB`, `opencode-*.db`), and read-only SQLite behavior.
+  **OpenCode (`opencode`):** Convert portable `opencode session export` (v2), `opencode export` (v1), and `opencode run --format json` files with `atif convert`, or sync SQLite databases and pre-1.2 `storage/` trees with `atif sync --from opencode --in <db|storage/>`. Current `run --format json` logs omit the user turn, and they omit model, working directory, and CLI version unless `--model` or `--agent-version` supplies the model or version. Successful runs convert agent activity only. See the [OpenCode Adapter guide](/guides/opencode) for the version compatibility matrix, store precedence (`$XDG_DATA_HOME`, `$OPENCODE_DB`, `opencode-*.db`), and read-only SQLite behavior.
 </Note>
 
 <Note>
