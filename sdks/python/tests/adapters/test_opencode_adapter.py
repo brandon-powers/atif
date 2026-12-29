@@ -612,6 +612,14 @@ def test_captured_location_switch(tmp_path: Path) -> None:
     assert any(s["source"] == "system" and "environment" in texts(s).lower() for s in steps)
 
 
+def test_captured_macos_location_switch(tmp_path: Path) -> None:
+    traj, steps = convert("mac_v2_location", tmp_path)
+    moved = load_export("mac_v2_location")["info"]["location"]["directory"]
+    assert traj["environments"][0]["cwd"] == moved
+    env = next(s for s in steps if s["source"] == "system" and "environment" in texts(s).lower())
+    assert "Platform: darwin" in texts(env)
+
+
 def test_v2_mcp_call_through_execute_is_preserved(tmp_path: Path) -> None:
     source = load_export("v2_mcp")
     nested = [

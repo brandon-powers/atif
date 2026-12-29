@@ -21,6 +21,7 @@ Real sessions:
 - captures/v2_*.jsonl except v2_0_*: OpenCode 2.6.7
 - captures/v2_mcp.jsonl: OpenCode 2.6.7. The MCP call is stored inside the execute tool.
 - captures/v2_fork.jsonl: OpenCode 2.6.7. Copied prefix messages keep the parent session and are marked on the fork steps.
+- captures/mac_v2_location.jsonl: OpenCode 2.6.7, captured on macOS. The location switch records Platform: darwin. Other macOS captures repeated scenarios already stored above and were not added again.
 - captures/*_db.sql: session tables from the matching real database (without cached models-dev catalog kv rows)
 - captures/v2_media_db.sql: the matching media database, including the blob row for the captured PNG
 
