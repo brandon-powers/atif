@@ -25,7 +25,6 @@ from typing import Any
 from atif.adapters._common._helpers import (
     extract_last_uuid,
     fallback_id,
-    is_opencode_export,
     parse_json_or_jsonl,
     safe_int,
 )
@@ -160,7 +159,7 @@ def looks_like_claude_code(
             return False
         if "session" in top_meta and "items" in top_meta:
             return False
-        if is_opencode_export(top_meta):
+        if isinstance(top_meta.get("info"), Mapping) and isinstance(top_meta.get("messages"), list):
             return False
     if any(_is_openai_chat_entry(obj) for obj in entries[:64]):
         return False

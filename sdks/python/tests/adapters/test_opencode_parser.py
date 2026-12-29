@@ -25,12 +25,11 @@ from typing import Any
 import pytest
 
 from atif import adapters
-from atif.adapters._common._helpers import is_opencode_export, parse_json_or_jsonl
+from atif.adapters._common._helpers import parse_json_or_jsonl
+from atif.adapters.opencode.norm import is_opencode_export, load_json, looks_like_opencode
 from atif.adapters.opencode.parser import (
     SQLITE_MAGIC,
     iter_opencode_stream_payloads,
-    load_json,
-    looks_like_opencode,
     parse_opencode_stream,
 )
 from atif.adapters.opencode.translator import translate_opencode_to_atif_events

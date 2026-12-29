@@ -31,8 +31,8 @@ from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.discovery import make_file_session_ref, walk_session_files
 from atif.adapters.protocol import ConvertOptions, PathLike, SessionRef, StoreOpenError
 
-from .norm import MEDIA_REF_RE, as_seq, as_str
-from .parser import SQLITE_MAGIC, OpenCodeSessionPayload, load_json, looks_like_opencode
+from .norm import MEDIA_REF_RE, as_seq, as_str, load_json, looks_like_opencode
+from .parser import SQLITE_MAGIC, OpenCodeSessionPayload
 from .translator import AGENT_NAME, child_action_ids, translate_opencode_session_to_atif_events
 
 

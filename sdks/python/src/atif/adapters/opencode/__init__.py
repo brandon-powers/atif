@@ -35,7 +35,8 @@ from atif.adapters.protocol import (
 )
 from atif.adapters.streams import write_event_stream
 
-from .parser import iter_opencode_stream_payloads, looks_like_opencode
+from .norm import looks_like_opencode
+from .parser import iter_opencode_stream_payloads
 from .store import (
     OpenCodeStoreSession,
     find_export_files,
