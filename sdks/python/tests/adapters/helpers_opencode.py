@@ -15,10 +15,11 @@
 
 """Helpers for OpenCode adapter tests.
 
-Fixtures under ``fixtures/opencode`` were captured from OpenCode 1.2.0, 1.19.6, 2.0.0 and 2.6.7
-running against a scripted model. The ``.sql`` files hold the session tables of those databases.
-Later captures add agent switches, a directory move, glob, fetch, skill, todo, a question, and
-a V1 MCP call.
+Fixtures under ``fixtures/opencode`` are OpenCode sessions. Most were recaptured with OpenCode's
+built-in models on 1.19.6, 2.0.0, and 2.6.7. The ``.sql`` files hold the session tables of those
+databases. A few fixtures remain from the earlier scripted-model captures where a real run did
+not produce the needed state: the 1.2.0 legacy session, V1 and 2.0.0 compaction, and the V1
+error export.
 """
 
 from __future__ import annotations

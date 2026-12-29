@@ -54,7 +54,7 @@ from .helpers_opencode import (
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw/x0F8jngAAAABJRU5ErkJggg=="
 )
-KEPT, DELETED = "ses_d3fa0c6bcffe2jGQpFwRiY745W", "ses_d3fa0bc05ffejP1svCSARZc345"
+KEPT, DELETED = "ses_d3e7f972bffeSQAl3qK9e51nSp", "ses_d3e7f8963ffeZPkCkYycf5bfBB"
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +84,10 @@ def test_db_matches_export(db_name: str, export: str, tmp_path: Path) -> None:
     exp_traj, exp_steps = convert(export, tmp_path)
     assert steps == exp_steps
     assert traj["final_metrics"] == exp_traj["final_metrics"]
-    assert traj["environments"][0]["vcs"] == {"system": "git", "root_dir": "/tmp/cap/proj"}
+    assert traj["environments"][0]["vcs"] == {
+        "system": "git",
+        "root_dir": "/tmp/real-oc/suite/proj",
+    }
     (child_id,) = set(sessions) - {src_id}
     child = sessions[child_id][0]
     assert child["session_id"] == src_id
@@ -95,7 +98,13 @@ def test_db_matches_export(db_name: str, export: str, tmp_path: Path) -> None:
 def test_split_and_inline_content_are_merged(tmp_path: Path) -> None:
     db = make_db(tmp_path / "opencode.db", "v2_rich_db")
     src = load_export("rich_session")
-    last = src["messages"][-2]
+    last = next(
+        m
+        for m in reversed(src["messages"])
+        if m.get("type") == "assistant"
+        and any(p.get("type") == "text" and p.get("text") for p in m.get("content") or [])
+    )
+    previous = next(p["text"] for p in last["content"] if p.get("type") == "text" and p.get("text"))
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(
             "UPDATE session_message SET data = json_set(data, '$.content', "
@@ -104,7 +113,10 @@ def test_split_and_inline_content_are_merged(tmp_path: Path) -> None:
         )
         conn.commit()
     _, steps = _load(db, tmp_path)[src["info"]["id"]]
-    assert steps[-1]["content"][0]["text"] == f"{last['content'][0]['text']}\ninline"
+    assert any(
+        previous in (c.get("text") or "") and "inline" in (c.get("text") or "")
+        for c in steps[-1]["content"]
+    )
 
 
 def test_migrated_v1_sessions_are_not_resurrected(tmp_path: Path) -> None:
@@ -332,14 +344,14 @@ def test_corrupt_database_and_wal_snapshot(tmp_path: Path) -> None:
         assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
         writer.execute("PRAGMA wal_autocheckpoint=0")
         writer.execute(
-            "UPDATE session_part SET data = ? WHERE ordinal = 0 AND type = 'text'",
+            "UPDATE session_part SET data = ? WHERE type = 'text'",
             ('{"type":"text","text":"committed wal frame"}',),
         )
         assert wal.with_name("opencode.db-wal").stat().st_size > 0
         writer.execute("BEGIN IMMEDIATE")
         writer.execute("UPDATE session_v2 SET title = 'Uncommitted'")
         writer.execute(
-            "UPDATE session_part SET data = ? WHERE ordinal = 0 AND type = 'text'",
+            "UPDATE session_part SET data = ? WHERE type = 'text'",
             ('{"type":"text","text":"uncommitted dirty"}',),
         )
         try:
@@ -349,7 +361,7 @@ def test_corrupt_database_and_wal_snapshot(tmp_path: Path) -> None:
                     (ref,) = store.discover()
                     dumped = json.dumps(list(store.iter_events(ref)))
             assert not caught
-            assert ref.session_id == "ses_d3fa0cfa8ffevXRooQfbzdBbJ9"
+            assert ref.session_id == "ses_d3e8ac9beffem6p7WeFgINc171"
             assert "committed wal frame" in dumped
             assert "uncommitted dirty" not in dumped
         finally:
