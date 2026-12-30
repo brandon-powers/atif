@@ -37,6 +37,10 @@ from .helpers_opencode import (
     fixture,
     load_export,
     load_run,
+    make_run_events,
+    make_v1_export,
+    make_v1_message,
+    make_v2_export,
     texts,
     validate,
 )
@@ -285,25 +289,23 @@ def test_legacy_v1_tokens(tmp_path: Path) -> None:
     assert steps[1]["metrics"]["output_tokens"] == tokens["output"]
 
 
-def _v1_message(data: dict[str, Any], index: int, mid: str, parts: list[Any], **info: Any) -> Any:
-    msg = copy.deepcopy(data["messages"][index])
-    latest = max(
-        m["info"]["time"].get("completed", m["info"]["time"]["created"]) for m in data["messages"]
-    )
-    time = {"created": latest + 100}
-    if msg["info"]["role"] == "assistant":
-        time["completed"] = latest + 150
-    msg["info"].update(id=mid, time=time, **info)
-    msg["parts"] = [{**p, "id": f"prt_{mid}_{i}", "messageID": mid} for i, p in enumerate(parts)]
-    return msg
-
-
 def test_v1_user_initiated_shell_and_subtask(tmp_path: Path) -> None:
-    data = load_export("v1_legacy")
-    user = _v1_message(
-        data,
-        0,
+    data = make_v1_export()
+    t = 1_767_225_600_200
+    tool = {
+        "type": "tool",
+        "tool": "bash",
+        "callID": "c_shell",
+        "state": {
+            "status": "completed",
+            "input": {"command": "echo hello"},
+            "output": "hello\n",
+            "time": {"start": t + 10, "end": t + 20},
+        },
+    }
+    user = make_v1_message(
         "msg_shell_u",
+        "user",
         [
             {
                 "type": "text",
@@ -311,18 +313,24 @@ def test_v1_user_initiated_shell_and_subtask(tmp_path: Path) -> None:
                 "synthetic": True,
             }
         ],
+        created=t,
     )
-    tool = next(p for p in data["messages"][1]["parts"] if p["type"] == "tool")
-    run = _v1_message(
-        data, 2, "msg_shell_a", [{**tool, "callID": "c_shell"}], parentID="msg_shell_u"
+    run = make_v1_message(
+        "msg_shell_a", "assistant", [tool], created=t + 10, parentID="msg_shell_u"
     )
-    sub = {
-        "type": "subtask",
-        "prompt": "look around",
-        "description": "explore",
-        "agent": "explore",
-    }
-    sub_user = _v1_message(data, 0, "msg_sub_u", [sub])
+    sub_user = make_v1_message(
+        "msg_sub_u",
+        "user",
+        [
+            {
+                "type": "subtask",
+                "prompt": "look around",
+                "description": "explore",
+                "agent": "explore",
+            }
+        ],
+        created=t + 100,
+    )
     task = {
         **tool,
         "tool": "task",
@@ -337,21 +345,27 @@ def test_v1_user_initiated_shell_and_subtask(tmp_path: Path) -> None:
             "metadata": {"sessionId": "ses_child"},
         },
     }
-    sub_run = _v1_message(
-        data, 2, "msg_sub_a", [task], parentID="msg_sub_u", agent="explore", mode="explore"
+    sub_run = make_v1_message(
+        "msg_sub_a",
+        "assistant",
+        [task],
+        created=t + 110,
+        parentID="msg_sub_u",
+        agent="explore",
+        mode="explore",
     )
     data["messages"] += [user, run, sub_user, sub_run]
     traj, steps = convert(data, tmp_path)
-    assert [s["source"] for s in steps[3:]] == ["user", "user", "user"]
-    assert texts(steps[3]) == "!echo hello"
-    assert texts(steps[4]) == "explore\nlook around"
-    assert steps[5]["actions"][0]["canonical"]["subagent"]["trajectory_id"] == "ses_child"
+    assert [s["source"] for s in steps[2:]] == ["user", "user", "user"]
+    assert texts(steps[2]) == "!echo hello"
+    assert texts(steps[3]) == "explore\nlook around"
+    assert steps[4]["actions"][0]["canonical"]["subagent"]["trajectory_id"] == "ses_child"
     assert traj["agent"]["role"] == "build"
-    assert traj["final_metrics"]["total_llm_calls"] == 2
+    assert traj["final_metrics"]["total_llm_calls"] == 1
 
 
 def test_v1_retry_and_error_after_finish(tmp_path: Path) -> None:
-    data = load_export("v1_legacy")
+    data = make_v1_export()
     last = data["messages"][-1]
     last["parts"].insert(0, {**last["parts"][0], "id": "prt_retry"})
     last["info"]["error"] = {
@@ -365,10 +379,15 @@ def test_v1_retry_and_error_after_finish(tmp_path: Path) -> None:
 
 
 def test_v1_background_task_result(tmp_path: Path) -> None:
-    data = load_export("v1_legacy")
+    data = make_v1_export()
     text = '<task id="ses_bg" state="error">\n<task_error>\nboom\n</task_error>\n</task>'
     data["messages"].append(
-        _v1_message(data, 0, "msg_bg", [{"type": "text", "text": text, "synthetic": True}])
+        make_v1_message(
+            "msg_bg",
+            "user",
+            [{"type": "text", "text": text, "synthetic": True}],
+            created=1_767_225_600_200,
+        )
     )
     _, steps = convert(data, tmp_path)
     result = steps[-1]["actions"][0]
@@ -376,7 +395,7 @@ def test_v1_background_task_result(tmp_path: Path) -> None:
 
 
 def test_running_v2_session_ignores_stale_outcome(tmp_path: Path) -> None:
-    data = load_export("minimal")
+    data = make_v2_export()
     later = data["info"]["time"]["idle"] + 1000
     data["messages"].append(
         {"id": "msg_next", "type": "user", "text": "again", "time": {"created": later}}
@@ -390,14 +409,14 @@ def test_running_v2_session_ignores_stale_outcome(tmp_path: Path) -> None:
     data["messages"].pop()
     assert convert(data, tmp_path)[0]["status"] == "completed"
 
-    data = load_export("minimal")
+    data = make_v2_export()
     data["info"]["time"]["busy"] = later
     assert convert(data, tmp_path)[0]["status"] == "running"
 
 
 def test_interrupted_v2_session_keeps_error(tmp_path: Path) -> None:
-    data = load_export("minimal")
-    last, idle = data["messages"][-2], data["messages"][-1]
+    data = make_v2_export()
+    last, idle = data["messages"][1], data["messages"][2]
     last.update(finish="error", error={"type": "aborted", "message": "Session interrupted: user"})
     idle["outcome"] = data["info"]["outcome"] = "interrupted"
     traj, steps = convert(data, tmp_path)
@@ -406,25 +425,47 @@ def test_interrupted_v2_session_keeps_error(tmp_path: Path) -> None:
 
 
 def test_v2_location_variant_and_reasoning(tmp_path: Path) -> None:
-    data = load_export("rich_session")
+    data = make_v2_export(cwd="/work/orig")
     first = data["messages"][1]
-    created = first["time"]["completed"]
-    data["messages"].insert(
-        2,
+    t = first["time"]["completed"]
+    first["model"] = {**first["model"], "variant": "high"}
+    first["content"] = [
+        {"type": "reasoning", "text": "a", "native": {"signature": "sig-a"}},
+        {"type": "reasoning", "text": "", "native": {"redactedData": "enc"}},
+        {"type": "text", "text": "done"},
+    ]
+    data["messages"][2:2] = [
         {
             "id": "msg_loc",
             "type": "location-switched",
             "location": {"directory": "/elsewhere"},
-            "previous": {"location": {"directory": "/work/opencode-scripted/proj"}},
-            "time": {"created": created},
+            "previous": {"location": {"directory": "/work/orig"}},
+            "time": {"created": t},
         },
-    )
-    data["info"]["location"] = {"directory": "/elsewhere"}
-    first["model"] = {**first["model"], "variant": "high"}
-    first["content"][0] = {"type": "reasoning", "text": "", "native": {"redactedData": "enc"}}
-    first["content"][0:0] = [
-        {"type": "reasoning", "text": "a", "native": {"signature": "sig-a"}},
+        {
+            "id": "msg_a2",
+            "type": "assistant",
+            "model": {"id": "muse-ember-1.1-free", "providerID": "opencode"},
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "call_sh",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "pwd"},
+                        "output": "/elsewhere\n",
+                    },
+                    "time": {"created": t + 10, "ran": t + 20, "completed": t + 30},
+                }
+            ],
+            "finish": "stop",
+            "tokens": {"input": 10, "output": 5},
+            "cost": 0.0,
+            "time": {"created": t + 5, "streamed": t + 15, "completed": t + 35},
+        },
     ]
+    data["info"]["location"] = {"directory": "/elsewhere"}
     traj, steps = convert(data, tmp_path)
     assert traj["agent"]["model"]["parameters"] == {}
     assert traj["environments"][0]["cwd"] == "/elsewhere"
@@ -437,7 +478,7 @@ def test_v2_location_variant_and_reasoning(tmp_path: Path) -> None:
 
 
 def test_v2_shell_message_and_skill(tmp_path: Path) -> None:
-    data = load_export("minimal")
+    data = make_v2_export()
     data["messages"][0]["skills"] = [{"id": "sk", "name": "Sk", "text": "skill body"}]
     t = data["info"]["time"]["idle"] + 10
     data["messages"].append(
@@ -489,8 +530,8 @@ def test_run_json_matches_export(export: str, run: str, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("fresh", [False, True])
 def test_run_json_retry_and_ordering(fresh: bool, tmp_path: Path) -> None:
-    events = load_run("v2_model_switch_run")
-    start = events[0]
+    events = make_run_events(text="first")
+    start, text, finish = events
     retry = {
         "type": "retry",
         "timestamp": start["timestamp"],
@@ -500,7 +541,7 @@ def test_run_json_retry_and_ordering(fresh: bool, tmp_path: Path) -> None:
         "error": {"type": "provider.rate-limit", "message": "Rate limit exceeded", "status": 429},
     }
     if not fresh:
-        _, steps = convert([start, retry, *events[1:]], tmp_path)
+        _, steps = convert([start, retry, text, finish], tmp_path)
         assert steps[0]["metrics"]["retry_count"] == 1
         denied = load_run("v2_denied_run")
         late = next(e for e in denied if e["type"] == "tool_use")
@@ -509,7 +550,6 @@ def test_run_json_retry_and_ordering(fresh: bool, tmp_path: Path) -> None:
     else:
         pre = {**start, "part": {**start["part"], "messageID": "msg_pre"}}
         failed_retry = {**retry, "messageID": "msg_pre"}
-        text = next(e for e in events if e["type"] == "text")
         mid = text["part"]["messageID"]
         rest = {
             **text,
@@ -519,11 +559,10 @@ def test_run_json_retry_and_ordering(fresh: bool, tmp_path: Path) -> None:
                 "text": " More.",
             },
         }
-        finish = next(e for e in events if e["type"] == "step_finish")
         _, steps = convert([pre, failed_retry, start, text, finish, rest], tmp_path)
         assert len(steps) == 1
         assert steps[0]["metrics"]["retry_count"] == 1
-        assert texts(steps[0]) == text["part"]["text"] + " More."
+        assert texts(steps[0]) == "first More."
 
 
 def test_v1_run_json_error_before_cleanup_and_synthetic(tmp_path: Path) -> None:
@@ -552,14 +591,21 @@ def test_v1_run_json_error_before_cleanup_and_synthetic(tmp_path: Path) -> None:
 
 
 def test_run_json_standalone_error(tmp_path: Path) -> None:
-    err = load_run("v1_error_run")[-1]
+    err = {
+        "type": "error",
+        "timestamp": 1_767_225_600_000,
+        "sessionID": "ses_err",
+        "error": {"name": "UnknownError", "data": {"message": "boom"}},
+    }
     traj, steps = convert([err], tmp_path)
     assert steps[0]["source"] == "system" and traj["status"] == "failed"
 
 
 def test_model_patch_without_provider_keeps_previous_model(tmp_path: Path) -> None:
-    data = load_export("minimal")
-    data["messages"][-2]["model"] = {"id": "other-model"}
+    data = make_v2_export()
+    second = {**data["messages"][1], "id": "msg_a2", "model": {"id": "other-model"}}
+    second["time"] = {"created": 1_767_225_600_052, "completed": 1_767_225_600_058}
+    data["messages"].insert(2, second)
     data["info"]["model"] = {"id": "other-model"}
     traj, steps = convert(data, tmp_path)
     assert traj["agent"]["model"] == {"name": "muse-ember-1.1-free", "provider": "opencode"}
@@ -567,16 +613,23 @@ def test_model_patch_without_provider_keeps_previous_model(tmp_path: Path) -> No
 
 
 def test_duplicate_call_ids_are_scoped(tmp_path: Path) -> None:
-    data = load_export("rich_session")
-    tools = [c for m in data["messages"] for c in m.get("content", []) if c["type"] == "tool"]
-    tools[1]["id"] = tools[0]["id"]
+    t = 1_767_225_600_020
+    tool = {
+        "type": "tool",
+        "id": "call_dup",
+        "name": "shell",
+        "state": {"status": "completed", "input": {"command": "echo 1"}, "output": "1\n"},
+        "time": {"created": t, "ran": t + 5, "completed": t + 10},
+    }
+    data = make_v2_export()
+    data["messages"][1]["content"] = [dict(tool), dict(tool)]
     _, steps = convert(data, tmp_path)
     ids = [a["action_id"] for a in actions(steps)]
-    assert len(ids) == len(set(ids))
+    assert len(ids) == 2 and len(ids) == len(set(ids))
 
 
 def test_v2_switch_markers_and_provider_tools(tmp_path: Path) -> None:
-    data = load_export("rich_session")
+    data = make_v2_export()
     first = data["messages"][1]
     t = data["messages"][0]["time"]["created"]
     plan = {"id": "msg_sw", "type": "agent-switched", "agent": "build", "previous": "plan"}
@@ -587,12 +640,21 @@ def test_v2_switch_markers_and_provider_tools(tmp_path: Path) -> None:
         "previous": {"id": "fake-0", "providerID": "fake"},
     }
     data["messages"][1:1] = [{**m, "time": {"created": t}} for m in (plan, model)]
-    tool = first["content"][-1]
-    tool["executed"] = True
-    pending = copy.deepcopy(tool)
-    pending.update(id="call_pending", state={"status": "streaming", "input": '{"pa'})
-    pending["time"] = {"created": tool["time"]["created"]}
-    first["content"].append(pending)
+    tool = {
+        "type": "tool",
+        "id": "call_srv",
+        "name": "websearch",
+        "executed": True,
+        "state": {"status": "completed", "input": {"query": "atif"}, "output": "ok"},
+        "time": {"created": t + 15, "ran": t + 40, "completed": t + 45},
+    }
+    pending = {
+        **tool,
+        "id": "call_pending",
+        "state": {"status": "streaming", "input": '{"pa'},
+        "time": {"created": tool["time"]["created"]},
+    }
+    first["content"] = [tool, pending]
     del first["time"]["streamed"]
     traj, steps = convert(data, tmp_path)
     step = steps[1]
@@ -604,14 +666,32 @@ def test_v2_switch_markers_and_provider_tools(tmp_path: Path) -> None:
 
 
 def test_v1_compaction_outcomes_and_retry_part(tmp_path: Path) -> None:
-    data = load_export("v1_compaction")
-    summary = next(m for m in data["messages"] if m["info"].get("summary") is True)
+    t = 1_767_225_600_200
     err = {"name": "APIError", "data": {"message": "rate limited", "isRetryable": True}}
-    retry = {"type": "retry", "attempt": 2, "error": err, "time": summary["info"]["time"]}
-    summary["parts"].insert(0, retry)
-    summary["info"]["error"] = err
-    index = data["messages"].index(summary)
-    data["messages"] = data["messages"][: index + 1]
+    data = make_v1_export()
+    comp_user = make_v1_message(
+        "msg_cu", "user", [{"type": "compaction", "auto": True}], created=t, summary=True
+    )
+    summary = make_v1_message(
+        "msg_cs",
+        "assistant",
+        [
+            {"type": "retry", "attempt": 2, "error": err, "time": {"created": t + 5}},
+            {"type": "step-start"},
+            {"type": "text", "text": "summary"},
+            {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.0,
+                "tokens": {"input": 5, "output": 2},
+            },
+        ],
+        created=t + 10,
+        parentID="msg_cu",
+        summary=True,
+        error=err,
+    )
+    data["messages"] += [comp_user, summary]
     traj, steps = convert(data, tmp_path)
     assert steps[-1]["metrics"]["retry_count"] == 2
     assert traj["status"] == "failed"
@@ -687,7 +767,7 @@ def test_captured_question_is_cancelled(tmp_path: Path) -> None:
 
 
 def test_run_json_background_wait_and_late_error(tmp_path: Path) -> None:
-    events = load_run("v2_model_switch_run")
+    events = make_run_events()
     tail = {"timestamp": events[-1]["timestamp"] + 1, "sessionID": events[0]["sessionID"]}
     wait = {"type": "background_wait", **tail, "jobs": []}
     err = {"type": "error", **tail, "error": {"type": "unknown", "message": "lost"}}
@@ -820,10 +900,7 @@ def test_fork_boundary_and_unattributed_cost_exclude_copied_prefix(tmp_path: Pat
 def test_run_message_ignores_non_text_and_unicode_digit_and_pulls_start_earlier(
     tmp_path: Path,
 ) -> None:
-    base = load_run("v2_model_switch_run")
-    start = base[0]
-    text = next(e for e in base if e["type"] == "text")
-    finish = next(e for e in base if e["type"] == "step_finish")
+    start, text, finish = make_run_events()
     mid = text["part"]["messageID"]
     stem = mid.removeprefix("msg_")
     sup = {

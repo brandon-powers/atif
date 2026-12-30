@@ -6,18 +6,20 @@ because one harness has V1 exports, V2 exports, run --format json logs, a
 SQLite store, and pre-1.2 JSON-folder storage.
 
 Layout
-- Top-level *.jsonl files are the sibling-style core set: V2 minimal, rich
-  tools, compaction, and run log; V1 export, 1.2.0 legacy export, and V1 run log.
-- captures/*.jsonl are extra scenario captures. Each JSONL input has a matching
-  *.expected.atif.jsonl golden. test_goldens.py and the parser ALL_FIXTURES
-  sweeps include both directories.
-- captures/*_db.sql are session-table dumps. They have no JSONL golden. Store
-  tests load them with make_db().
+- Top-level *.jsonl files are the 7 core fixtures (V2 minimal, rich tools,
+  compaction, and run log; V1 export, 1.2.0 legacy export, and V1 run log).
+  Each has a checked-in *.expected.atif.jsonl golden.
+- captures/*.jsonl are extra real/scripted scenario captures. Two canonical
+  captures (v2_fork and v2_model_switch_run) also keep checked-in goldens
+  (9 canonical goldens total in test_goldens.py); all 32 JSONL fixtures are
+  detected, parsed, and strictly validated as both ATIF-E and ATIF in
+  test_opencode_parser.py, plus targeted behavioral checks in test_opencode_*.py.
+- captures/*_db.sql are session-table dumps loaded by store tests with make_db().
 - Helpers look up a stem in the top-level directory first, then captures/.
 
-Every JSONL file below is also covered by detection, parse, convert-to-valid
-ATIF, and golden parity. The "Named tests" column lists the extra behavior
-checks. "sweeps only" means those extra checks are absent.
+Every JSONL file below is covered by detection, parse, strict ATIF-E/ATIF
+validation, and named behavioral assertions. Pure unit-level edge cases use
+compact synthetic builders in helpers_opencode.py instead of mutating captures.
 
 Real sessions were captured with OpenCode's built-in models. The usual model is
 opencode/muse-ember-1.1-free. Model-switch and fork sessions continue on

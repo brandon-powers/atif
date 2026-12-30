@@ -100,3 +100,171 @@ def make_db(path: Path, name: str, *sql: str) -> Path:
     with closing(sqlite3.connect(path)) as conn:
         conn.executescript(script + "".join(f";{stmt}" for stmt in sql))
     return path
+
+
+def make_v2_export(
+    messages: list[dict[str, Any]] | None = None,
+    *,
+    sid: str = "ses_v2_synth",
+    cwd: str = "/work/proj",
+    model: dict[str, Any] | None = None,
+    info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a minimal valid V2 export payload for unit-level edge tests."""
+    t0 = 1_767_225_600_000
+    mdl = model or {"id": "muse-ember-1.1-free", "providerID": "opencode"}
+    default_msgs: list[dict[str, Any]] = [
+        {"id": "msg_u1", "type": "user", "text": "hi", "time": {"created": t0}},
+        {
+            "id": "msg_a1",
+            "type": "assistant",
+            "agent": "build",
+            "model": dict(mdl),
+            "content": [{"type": "text", "text": "hello"}],
+            "finish": "stop",
+            "tokens": {"input": 10, "output": 5},
+            "cost": 0.0,
+            "time": {"created": t0 + 10, "streamed": t0 + 30, "completed": t0 + 50},
+        },
+        {"id": "msg_idle", "type": "idle", "outcome": "completed", "time": {"created": t0 + 60}},
+    ]
+    base_info: dict[str, Any] = {
+        "id": sid,
+        "title": "Synthetic V2",
+        "location": {"directory": cwd},
+        "model": dict(mdl),
+        "outcome": "completed",
+        "time": {"created": t0, "updated": t0 + 60, "busy": t0 + 10, "idle": t0 + 60},
+    }
+    if info:
+        base_info.update(info)
+    return {"info": base_info, "messages": default_msgs if messages is None else messages}
+
+
+def make_v1_message(
+    mid: str,
+    role: str,
+    parts: list[dict[str, Any]],
+    *,
+    sid: str = "ses_v1_synth",
+    created: int = 1_767_225_600_000,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a minimal valid V1 ``{info, parts}`` message entry."""
+    time: dict[str, Any] = {"created": created}
+    info: dict[str, Any] = {"id": mid, "sessionID": sid, "role": role, "time": time}
+    if role == "assistant":
+        time["completed"] = created + 50
+        info.update(
+            modelID="demo-1",
+            providerID="opencode",
+            agent="build",
+            mode="build",
+            finish="stop",
+            tokens={"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            cost=0.0,
+        )
+    info.update(extra)
+    full_parts = [
+        {"id": f"prt_{mid}_{i}", "sessionID": sid, "messageID": mid, **p}
+        for i, p in enumerate(parts)
+    ]
+    return {"info": info, "parts": full_parts}
+
+
+def make_v1_export(
+    messages: list[dict[str, Any]] | None = None,
+    *,
+    sid: str = "ses_v1_synth",
+    version: str = "1.19.6",
+    cwd: str = "/work/proj",
+    info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a minimal valid V1 export payload for unit-level edge tests."""
+    t0 = 1_767_225_600_000
+    default_msgs = [
+        make_v1_message("msg_u1", "user", [{"type": "text", "text": "hi"}], sid=sid, created=t0),
+        make_v1_message(
+            "msg_a1",
+            "assistant",
+            [
+                {"type": "step-start"},
+                {"type": "text", "text": "ok"},
+                {
+                    "type": "step-finish",
+                    "reason": "stop",
+                    "cost": 0.0,
+                    "tokens": {"input": 10, "output": 5},
+                },
+            ],
+            sid=sid,
+            created=t0 + 10,
+            parentID="msg_u1",
+        ),
+    ]
+    base_info: dict[str, Any] = {
+        "id": sid,
+        "version": version,
+        "directory": cwd,
+        "title": "Synthetic V1",
+        "time": {"created": t0, "updated": t0 + 60},
+    }
+    if info:
+        base_info.update(info)
+    return {"info": base_info, "messages": default_msgs if messages is None else messages}
+
+
+def make_run_events(
+    *,
+    sid: str = "ses_run_synth",
+    mid: str = "msg_run_1",
+    text: str = "ok",
+    start: int = 1_767_225_600_000,
+) -> list[dict[str, Any]]:
+    """Build a minimal valid ``opencode run --format json`` NDJSON event sequence."""
+    stem = mid.removeprefix("msg_")
+    return [
+        {
+            "type": "step_start",
+            "timestamp": start,
+            "sessionID": sid,
+            "part": {
+                "id": f"prt_{stem}_start",
+                "sessionID": sid,
+                "messageID": mid,
+                "type": "step-start",
+            },
+        },
+        {
+            "type": "text",
+            "timestamp": start + 10,
+            "sessionID": sid,
+            "part": {
+                "id": f"prt_{stem}_text",
+                "sessionID": sid,
+                "messageID": mid,
+                "type": "text",
+                "text": text,
+                "time": {"start": start + 5, "end": start + 10},
+            },
+        },
+        {
+            "type": "step_finish",
+            "timestamp": start + 20,
+            "sessionID": sid,
+            "part": {
+                "id": f"prt_{stem}_finish",
+                "sessionID": sid,
+                "messageID": mid,
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0,
+                "tokens": {
+                    "input": 10,
+                    "output": 5,
+                    "reasoning": 0,
+                    "cache": {"read": 0, "write": 0},
+                },
+            },
+        },
+    ]

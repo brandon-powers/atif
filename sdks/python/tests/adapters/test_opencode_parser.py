@@ -44,10 +44,13 @@ ALL_FIXTURES = [p for p in ALL_FIXTURES if ".expected." not in p.name]
 
 
 @pytest.mark.parametrize("path", ALL_FIXTURES, ids=lambda p: p.stem)
-def test_captures_are_detected_and_parsed(path: Any) -> None:
+def test_captures_are_detected_and_parsed(path: Path, tmp_path: Path) -> None:
     assert adapters.detect_adapter(path) == "opencode"
     (payload,) = parse_opencode_stream(path.read_bytes())
     assert payload.messages or payload.events
+    traj, steps = convert(path.stem, tmp_path)
+    assert traj["agent"]["name"] == "opencode"
+    assert steps
 
 
 def test_pretty_and_batched_exports() -> None:

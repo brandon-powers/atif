@@ -519,9 +519,25 @@ def test_constructed_folder_tree_matches_v1_export(tmp_path: Path) -> None:
     info = load_export("v1_export")["info"]
     loaded = _load(storage, tmp_path)
     export_traj, export_steps = convert("v1_export", tmp_path)
+    db_sessions = _load(make_db(tmp_path / "v1.db", "v1_rich_db"), tmp_path)
+    db_traj, db_steps = db_sessions[info["id"]]
     ((traj, steps),) = loaded.values()
-    assert traj["id"] == export_traj["id"]
+    assert traj["id"] == export_traj["id"] == db_traj["id"]
     assert [s.get("source") for s in steps] == [s.get("source") for s in export_steps]
+    # v1.1.65 projection strips v1.19's file.synthetic on steps 0-1; remaining steps match.
+    assert steps[2:] == export_steps[2:] == db_steps[2:]
+    assert export_steps == db_steps
+    assert traj["final_metrics"] == export_traj["final_metrics"] == db_traj["final_metrics"]
+    assert traj["extensions"]["ai.opencode"]["source"] == "json_store"
+    assert db_traj["extensions"]["ai.opencode"]["source"] == "sqlite_store"
+    assert export_traj["extensions"]["ai.opencode"]["source"] == "session_export"
+    assert traj["extensions"]["ai.opencode"]["schema_version"] == "v1"
+    # On v1_legacy (no v1.19 synthetic file parts), json_store matches session_export 100%.
+    legacy_storage = _write_constructed_folder_tree(tmp_path / "legacy_data", "v1_legacy")
+    ((legacy_traj, legacy_steps),) = _load(legacy_storage, tmp_path).values()
+    legacy_exp_traj, legacy_exp_steps = convert("v1_legacy", tmp_path)
+    assert legacy_steps == legacy_exp_steps
+    assert legacy_traj["final_metrics"] == legacy_exp_traj["final_metrics"]
     session_path = storage / "session" / info["projectID"] / f"{info['id']}.json"
     stored_session = json.loads(session_path.read_text(encoding="utf-8"))
     assert not {"path", "agent", "model", "cost", "tokens", "workspaceID", "metadata"} & set(
