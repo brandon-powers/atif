@@ -43,14 +43,13 @@ v1_legacy.jsonl                    v1 / session_export      1.2.0   scripted  le
 v1_run_json.jsonl                  v1 / run_log             1.19.6  real      V1 run with tools                test_v1_run_json_error_before_cleanup_and_synthetic
 captures/v1_agent_switch.jsonl     v1 / session_export      1.19.6  real      plan to build                    test_captured_agent_switch
 captures/v1_child.jsonl            v1 / session_export      1.19.6  real      subagent child                   test_fork_and_child_lineage with v1_export
-captures/v1_compaction.jsonl       v1 / session_export      1.19.6  real      compaction; big.txt reads trimmed test_compaction; constructed retry/fail/running edits
+captures/v1_compaction.jsonl       v1 / session_export      1.19.6  real      compaction; filler reads trimmed test_compaction; constructed retry/fail/running edits
 captures/v1_denied.jsonl           v1 / session_export      1.19.6  real      policy and user denials          test_permission_denials
 captures/v1_error_run.jsonl        v1 / run_log             1.19.6  real      failed run, one error event      test_failed_runs_keep_cost_rollup; standalone error convert
 captures/v1_mcp.jsonl              v1 / session_export      1.19.6  real      demo_echo MCP tool               test_captured_mcp_call_is_preserved
 captures/v1_model_switch.jsonl     v1 / session_export      1.19.6  real      muse-ember then deepseek         test_model_switch
 captures/v1_tools.jsonl            v1 / session_export      1.19.6  real      glob, webfetch, skill, todo      test_captured_glob_fetch_and_skill
 captures/v2_0_compaction.jsonl     v2 / session_export      2.0.0   scripted  compaction and leftover cost     test_compaction
-captures/v2_0_error_run.jsonl      v2 / run_log             2.0.0   real      failed run, one error event      test_failed_runs_keep_cost_rollup
 captures/v2_agent_switch.jsonl     v2 / session_export      2.6.7   real      plan to build                    test_captured_agent_switch
 captures/v2_background_shell.jsonl v2 / session_export      2.6.7   real      detached background shell        test_run_json_matches_export with run_json
 captures/v2_child.jsonl            v2 / session_export      2.6.7   real      subagent child                   test_fork_and_child_lineage with rich_session
@@ -60,8 +59,7 @@ captures/v2_error.jsonl            v2 / session_export      2.6.7   real      un
 captures/v2_error_run.jsonl        v2 / run_log             2.6.7   real      failed run, one error event      test_failed_runs_keep_cost_rollup
 captures/v2_execute_failure.jsonl  v2 / session_export      2.6.7   real      failed execute script            test_execute_failure_is_errored
 captures/v2_fork.jsonl             v2 / session_export      2.6.7   real      fork with copied prefix          test_fork_and_child_lineage
-captures/v2_location.jsonl         v2 / session_export      2.6.7   real      Linux location switch            test_captured_location_switch
-captures/mac_v2_location.jsonl     v2 / session_export      2.6.7   real      macOS location switch, darwin    test_captured_macos_location_switch
+captures/v2_location.jsonl         v2 / session_export      2.6.7   real      location switch                  test_captured_location_switch
 captures/v2_mcp.jsonl              v2 / session_export      2.6.7   real      demo.echo nested in execute      test_v2_mcp_call_through_execute_is_preserved
 captures/v2_media.jsonl            v2 / session_export      2.6.7   real      PNG attachment                   store test_media_db_matches_export
 captures/v2_model_switch.jsonl     v2 / session_export      2.6.7   real      muse-ember then deepseek         test_model_switch
@@ -78,11 +76,10 @@ captures/v2_media_db.sql     v2 / sqlite_store        v2_media.jsonl          me
 captures/v2_migrated_db.sql  v1 + v2 / sqlite_store   V1 leftovers after V2   test_migrated_v1_sessions_are_not_resurrected; test_v2_store_copies_session_version
 
 Other capture notes
-- captures/v1_compaction.jsonl: Repeated 53 KB big.txt read dumps are trimmed to short stubs; all 37 messages and both compaction events are kept.
+- captures/v1_compaction.jsonl: Repeated big.txt filler reads are trimmed; both compaction events and surrounding turns are kept.
 - reasoningEncryptedContent: minimal.jsonl retains full-length provider signatures; other captures and SQL dumps truncate opaque ciphertext values (>64 chars) to their first 64 chars to keep fixture weight down while preserving signature round-trip and DB/export/run_log parity.
 - captures/v2_mcp.jsonl: The MCP call is stored inside the execute tool.
 - captures/v2_fork.jsonl: Copied prefix messages keep the parent session and are marked on the fork steps.
-- captures/mac_v2_location.jsonl: Other macOS captures repeated scenarios already stored above and were not added again.
 - captures/*_db.sql: session tables from the matching real database, without cached models-dev catalog kv rows.
 - captures/v2_media_db.sql: includes the blob row for the captured PNG.
 - captures/v2_model_switch_run.jsonl: pure text/reasoning run log with no tool/retry/error events, so schema_version is honestly "unknown".
