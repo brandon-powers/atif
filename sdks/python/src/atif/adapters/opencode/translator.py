@@ -568,13 +568,7 @@ def _run_error(b: Builder, ts: str, err: dict[str, Any]) -> None:
 
 def _translate_run(b: Builder, events: Sequence[Mapping[str, Any]]) -> None:
     """Group run events by message, since parts of one message can arrive late."""
-    # Real V1 tool parts use ``callID`` and a ``prt_`` id. V2 tool parts use ``partID``.
-    # A tool-less run log does not expose that split, so those runs keep the message id.
-    v1_run = any(
-        as_str(part.get("callID")) and as_str(part.get("id")).startswith("prt_")
-        for ev in events
-        if (part := as_mapping(ev.get("part")))
-    )
+    v1_run = b.schema == "v1"
     messages: dict[str, _RunMessage] = {}
     current: _RunMessage | None = None
     retrying: _RunMessage | None = None
@@ -693,10 +687,11 @@ def translate_opencode_session_to_atif_events(
         trajectory_id=trajectory_id.strip() or raw_id or sid,
         info=payload.info,
         schema=payload.schema_version,
+        source=payload.source,
         vcs=payload.vcs,
         parent_action_id=payload.parent_action_id,
     )
-    if payload.schema_version == "run-json":
+    if payload.source == "run_log":
         _translate_run(b, payload.events)
     elif payload.schema_version == "v1":
         _translate_v1(b, payload.messages)

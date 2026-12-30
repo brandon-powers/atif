@@ -29,6 +29,7 @@ from atif.adapters._common._helpers import parse_json_or_jsonl
 from atif.adapters.opencode.norm import is_opencode_export, load_json, looks_like_opencode
 from atif.adapters.opencode.parser import (
     SQLITE_MAGIC,
+    infer_run_schema_version,
     iter_opencode_stream_payloads,
     parse_opencode_stream,
 )
@@ -194,13 +195,16 @@ def test_stream_payloads_and_buffered_parity() -> None:
     )
 
     run = fixture("run_json").read_bytes()
-    assert [p.schema_version for p in _stream(run)] == ["run-json"]
+    assert [(p.schema_version, p.source) for p in _stream(run)] == [("v2", "run_log")]
     assert list(adapters.iter_events_bytes(run, from_format="opencode")) == (
         translate_opencode_to_atif_events(run)
     )
 
     mixed = export.rstrip() + b"\n" + run
-    assert [p.schema_version for p in _stream(mixed)] == ["v2", "run-json"]
+    assert [(p.schema_version, p.source) for p in _stream(mixed)] == [
+        ("v2", "session_export"),
+        ("v2", "run_log"),
+    ]
     assert list(adapters.iter_events_bytes(mixed, from_format="opencode")) == (
         translate_opencode_to_atif_events(mixed)
     )
@@ -298,3 +302,34 @@ def test_trailing_junk_after_pretty_export_is_rejected() -> None:
         parse_opencode_stream(pretty)
     with pytest.raises(UnsupportedFormatError):
         list(adapters.iter_events_bytes(pretty, from_format="opencode"))
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([{"type": "tool_use", "part": {"partID": "prt_1", "id": "call_1"}}], "v2"),
+        ([{"type": "retry", "attempt": 1}], "v2"),
+        ([{"type": "background_wait"}], "v2"),
+        ([{"type": "error", "error": {"type": "provider.no-route"}}], "v2"),
+        ([{"type": "tool_use", "part": {"callID": "call_1", "id": "prt_1"}}], "v1"),
+        ([{"type": "error", "error": {"name": "UnknownError"}}], "v1"),
+        (
+            [
+                {"type": "step_start", "part": {"id": "prt_1", "type": "step-start"}},
+                {"type": "text", "part": {"id": "prt_2", "type": "text", "text": "ok"}},
+                {"type": "step_finish", "part": {"id": "prt_3", "type": "step-finish"}},
+            ],
+            "unknown",
+        ),
+        # V2 marker wins if mixed with a legacy-shaped error.
+        (
+            [
+                {"type": "error", "error": {"name": "Legacy"}},
+                {"type": "retry", "attempt": 1},
+            ],
+            "v2",
+        ),
+    ],
+)
+def test_infer_run_schema_version_markers(events: list[dict[str, Any]], expected: str) -> None:
+    assert infer_run_schema_version(events) == expected

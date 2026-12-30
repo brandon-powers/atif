@@ -47,6 +47,7 @@ from .norm import (
     tool_approval,
     tool_output,
 )
+from .parser import SchemaVersion, SessionSource
 
 AGENT_NAME = "opencode"
 OPENCODE_EXT_NAMESPACE = "ai.opencode"
@@ -140,15 +141,17 @@ class Builder:
         session_id: str,
         trajectory_id: str,
         info: Mapping[str, Any],
-        schema: str,
+        schema: SchemaVersion,
+        source: SessionSource = "session_export",
         vcs: Mapping[str, Any] | None = None,
         parent_action_id: str = "",
     ) -> None:
-        self.session_id, self.trajectory_id, self.info, self.schema = (
+        self.session_id, self.trajectory_id, self.info, self.schema, self.source = (
             session_id,
             trajectory_id,
             info,
             schema,
+            source,
         )
         self.vcs, self.parent_action_id = vcs, parent_action_id
         self.version = as_str(info.get("version"))
@@ -216,7 +219,7 @@ class Builder:
             agent["role"] = self.role
         if self.model[0]:
             agent["model"] = model_meta(self.model)
-        ext: dict[str, Any] = {"schema_version": self.schema}
+        ext: dict[str, Any] = {"schema_version": self.schema, "source": self.source}
         share = as_str(as_mapping(info.get("share")).get("url"))
         for key, val in (
             ("project_id", as_str(info.get("projectID"))),

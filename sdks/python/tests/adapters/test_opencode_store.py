@@ -73,9 +73,10 @@ def _load(location: Path, tmp_path: Path) -> dict[str, tuple[dict[str, Any], lis
 
 
 @pytest.mark.parametrize(
-    ("db_name", "export"), [("v2_rich_db", "rich_session"), ("v1_rich_db", "v1_export")]
+    ("db_name", "export", "schema"),
+    [("v2_rich_db", "rich_session", "v2"), ("v1_rich_db", "v1_export", "v1")],
 )
-def test_db_matches_export(db_name: str, export: str, tmp_path: Path) -> None:
+def test_db_matches_export(db_name: str, export: str, schema: str, tmp_path: Path) -> None:
     db = make_db(tmp_path / "opencode.db", db_name)
     before = db.read_bytes()
     sessions = _load(db, tmp_path)
@@ -84,6 +85,10 @@ def test_db_matches_export(db_name: str, export: str, tmp_path: Path) -> None:
     exp_traj, exp_steps = convert(export, tmp_path)
     assert steps == exp_steps
     assert traj["final_metrics"] == exp_traj["final_metrics"]
+    assert traj["extensions"]["ai.opencode"]["schema_version"] == schema
+    assert traj["extensions"]["ai.opencode"]["source"] == "sqlite_store"
+    assert exp_traj["extensions"]["ai.opencode"]["schema_version"] == schema
+    assert exp_traj["extensions"]["ai.opencode"]["source"] == "session_export"
     source = load_export(export)
     directory = source["info"].get("directory") or source["info"]["location"]["directory"]
     assert traj["environments"][0]["vcs"] == {"system": "git", "root_dir": directory}
@@ -153,6 +158,17 @@ def test_migrated_v1_sessions_are_not_resurrected(tmp_path: Path) -> None:
             f"UPDATE kv SET value = '{state}' WHERE key = 'migration.v1-v2'",
         )
         return {r.session_id for r in adapters.discover_sessions("opencode", location=path)}
+
+    in_progress = make_db(
+        tmp_path / "in_progress.db",
+        "v2_migrated_db",
+        """UPDATE kv SET value = '{"phase":"sessions"}' WHERE key = 'migration.v1-v2'""",
+    )
+    loaded = _load(in_progress, tmp_path)
+    assert loaded[KEPT][0]["extensions"]["ai.opencode"]["schema_version"] == "v2"
+    assert loaded[KEPT][0]["extensions"]["ai.opencode"]["source"] == "sqlite_store"
+    assert loaded[DELETED][0]["extensions"]["ai.opencode"]["schema_version"] == "v1"
+    assert loaded[DELETED][0]["extensions"]["ai.opencode"]["source"] == "sqlite_store"
 
     assert ids('{"phase":"sessions"}') == {KEPT, DELETED}
     assert ids(f'{{"phase":"sessions","cursor":"{KEPT}"}}') == {KEPT, DELETED}
@@ -601,6 +617,8 @@ def test_folder_edge_cases_and_overwrite_guard(
         assert ref.path is not None and ref.path.parent.name == "proj_new"
         traj, _ = split(validate(list(store.iter_events(ref)), tmp_path))
         assert traj["title"] == "Newer Title"
+        assert traj["extensions"]["ai.opencode"]["schema_version"] == "v1"
+        assert traj["extensions"]["ai.opencode"]["source"] == "json_store"
         assert traj["extensions"]["ai.opencode"]["share_url"] == "https://share.example/s"
         msg_file = next(p for p in ref.backing_files if p.parent.parent.name == "message")
         part_file = next(p for p in ref.backing_files if p.parent.parent.name == "part")

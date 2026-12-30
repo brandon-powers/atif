@@ -869,3 +869,24 @@ def test_multi_payload_forwards_session_id_option() -> None:
     events = list(adapters.get_adapter("opencode").iter_events(io.BytesIO(raw), options=opts))
     assert events
     assert {e["session_id"] for e in events} == {"override-sid"}
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_schema"),
+    [
+        ("run_json", "v2"),
+        ("v2_denied_run", "v2"),
+        ("v2_error_run", "v2"),
+        ("v2_0_error_run", "v2"),
+        ("v1_run_json", "v1"),
+        ("v1_error_run", "v1"),
+        ("v2_model_switch_run", "unknown"),
+    ],
+)
+def test_run_log_provenance_schema_and_source(
+    name: str, expected_schema: str, tmp_path: Path
+) -> None:
+    traj, _ = convert(name, tmp_path)
+    ext = traj["extensions"]["ai.opencode"]
+    assert ext["schema_version"] == expected_schema
+    assert ext["source"] == "run_log"

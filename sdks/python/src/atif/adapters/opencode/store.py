@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from atif.adapters._common._helpers import parse_iso_time
 from atif.adapters.discovery import is_dir_no_symlink, make_file_session_ref, walk_session_files
@@ -52,7 +52,7 @@ from .translator import (
 
 @dataclass(frozen=True, slots=True)
 class _Schema:
-    name: str
+    name: Literal["v1", "v2"]
     session: str
     message: str
     part: str
@@ -322,6 +322,7 @@ class _Database:
             schema.name,
             _session_info(sess, is_v2),
             messages,
+            source="sqlite_store",
             vcs=self._vcs(sess.get("project_id")),
             root_id=self._root(sid, schema, parent_id) if parent_id else sid,
         )

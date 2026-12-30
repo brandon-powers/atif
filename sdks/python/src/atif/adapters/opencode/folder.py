@@ -145,6 +145,7 @@ def load_folder_session(
         "v1",
         info,
         messages,
+        source="json_store",
         vcs=(
             vcs_from_project(_read_json(root / "project" / f"{project_id}.json"))
             if project_id
