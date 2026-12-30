@@ -78,7 +78,8 @@ captures/v2_media_db.sql     v2 / sqlite_store        v2_media.jsonl          me
 captures/v2_migrated_db.sql  v1 + v2 / sqlite_store   V1 leftovers after V2   test_migrated_v1_sessions_are_not_resurrected; test_v2_store_copies_session_version
 
 Other capture notes
-- captures/v1_compaction.jsonl: Repeated 53 KB big.txt read dumps are trimmed; both compaction events are kept.
+- captures/v1_compaction.jsonl: Repeated 53 KB big.txt read dumps are trimmed to short stubs; all 37 messages and both compaction events are kept.
+- reasoningEncryptedContent: minimal.jsonl retains full-length provider signatures; other captures and SQL dumps truncate opaque ciphertext values (>64 chars) to their first 64 chars to keep fixture weight down while preserving signature round-trip and DB/export/run_log parity.
 - captures/v2_mcp.jsonl: The MCP call is stored inside the execute tool.
 - captures/v2_fork.jsonl: Copied prefix messages keep the parent session and are marked on the fork steps.
 - captures/mac_v2_location.jsonl: Other macOS captures repeated scenarios already stored above and were not added again.
@@ -86,33 +87,6 @@ Other capture notes
 - captures/v2_media_db.sql: includes the blob row for the captured PNG.
 - captures/v2_model_switch_run.jsonl: pure text/reasoning run log with no tool/retry/error events, so schema_version is honestly "unknown".
 
-Constructed tests edit a captured session for a retry, a running status, a user-started shell, a reasoning signature, a failed V2 compaction, and v1.1.65 JSON-folder storage trees. Those edits are not captures, and follow the pinned upstream schemas below. Most real V1 and V2 captures already include reasoning signatures from reasoningEncryptedContent.
+Constructed tests edit a captured session for a retry, a running status, a user-started shell, a reasoning signature, a failed V2 compaction, and v1.1.65 JSON-folder storage trees. Those edits are not captures.
 
-Verified upstream schema references (anomalyco/opencode)
-- ("v1", "json_store") [v0.6.0–<1.2.0]:
-  - https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/storage/storage.ts
-  - https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/session/index.ts
-  - https://github.com/anomalyco/opencode/blob/v1.1.65/packages/opencode/src/session/message-v2.ts
-- ("v1", "sqlite_store") [v1.2.0–<2.0.0]:
-  - https://github.com/anomalyco/opencode/blob/v1.2.0/packages/opencode/src/session/session.sql.ts
-  - https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/schema.ts
-  - https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/message-v2.ts
-- ("v2", "sqlite_store") [v2.0.0+]:
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/sql.ts
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session.ts
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session-message.ts
-- ("v1", "session_export") [v0.11.3–<2.0.0]:
-  - https://github.com/anomalyco/opencode/blob/v0.11.3/packages/opencode/src/cli/cmd/export.ts
-  - https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/export.ts
-- ("v2", "session_export") [v2.0.0+, CLI / Desktop / Web]:
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session-transfer.ts
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/transfer.ts
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/desktop/crates/opencode-kit/src/session_ops.rs
-- ("v1", "run_log") [v0.11.3–<2.0.0]:
-  - https://github.com/anomalyco/opencode/blob/v0.11.3/packages/opencode/src/cli/cmd/run.ts
-  - https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/run.ts
-- ("v2", "run_log") [v2.0.0+]:
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/cli/src/commands/handlers/run.ts
-  - https://github.com/anomalyco/opencode/blob/v2.6.7/packages/schema/src/session-event.ts
-- Out of scope (pre-0.6.0 slug layout):
-  - https://github.com/anomalyco/opencode/blob/v0.5.29/packages/opencode/src/session/index.ts
+Pinned upstream anomalyco/opencode schema links for every (schema_version, source) cell live in docs-mintlify/guides/opencode.mdx.
