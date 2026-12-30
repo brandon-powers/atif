@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import stat
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +91,19 @@ def listdir(directory: Path, *, warn: bool = False) -> list[Path]:
         return []
 
 
+def _safe_segment(value: str) -> bool:
+    return bool(value) and "/" not in value and "\\" not in value and value not in (".", "..")
+
+
+def _safe_json_path(root: Path, subdir: str, stem: str) -> Path | None:
+    if not (_safe_segment(subdir) and _safe_segment(stem)):
+        return None
+    parent = root / subdir
+    if not is_dir_no_symlink(parent):
+        return None
+    return parent / f"{stem}.json"
+
+
 def _json_files(directory: Path) -> list[Path]:
     if not is_dir_no_symlink(directory):
         return []
@@ -98,7 +111,10 @@ def _json_files(directory: Path) -> list[Path]:
 
 
 def _session_files(root: Path) -> list[Path]:
-    return [p for project in listdir(root / _SESSION) for p in _json_files(project)]
+    base = root / _SESSION
+    if not is_dir_no_symlink(base):
+        return []
+    return [p for project in listdir(base) for p in _json_files(project)]
 
 
 def _fill_ids(record: dict[str, Any], **ids: str) -> dict[str, Any]:
@@ -122,35 +138,45 @@ def load_folder_session(
     info = _fill_ids(info, id=session_id, projectID=session_path.parent.name)
     if not info.get("share"):
         for subdir in ("session_share", "share"):
-            if (sidecar := _read_json(root / subdir / f"{session_id}.json")) and (
-                url := as_str(sidecar.get("url"))
+            sidecar_path = _safe_json_path(root, subdir, session_id)
+            if (
+                sidecar_path
+                and (sidecar := _read_json(sidecar_path))
+                and (url := as_str(sidecar.get("url")))
             ):
                 info["share"] = {"url": url}
                 break
     messages: list[dict[str, Any]] = []
-    for msg_path in _json_files(root / _MESSAGE / session_id):
+    msg_dir = (
+        root / _MESSAGE / session_id
+        if is_dir_no_symlink(root / _MESSAGE) and _safe_segment(session_id)
+        else None
+    )
+    part_root_ok = is_dir_no_symlink(root / _PART)
+    for msg_path in _json_files(msg_dir) if msg_dir is not None else ():
         if (msg := _read_json(msg_path)) is None:
             continue
         mid = msg_path.stem
-        parts = [
-            _fill_ids(part, id=p.stem, messageID=mid, sessionID=session_id)
-            for p in _json_files(root / _PART / mid)
-            if (part := _read_json(p)) is not None
-        ]
+        parts = (
+            [
+                _fill_ids(part, id=p.stem, messageID=mid, sessionID=session_id)
+                for p in _json_files(root / _PART / mid)
+                if (part := _read_json(p)) is not None
+            ]
+            if part_root_ok and _safe_segment(mid)
+            else []
+        )
         parts.sort(key=lambda part: as_str(part.get("id")))
         messages.append({"info": _fill_ids(msg, id=mid, sessionID=session_id), "parts": parts})
     messages.sort(key=lambda item: _created(item["info"]))
     parent_id, project_id = as_str(info.get("parentID")), as_str(info.get("projectID"))
+    proj_path = _safe_json_path(root, "project", project_id) if project_id else None
     return OpenCodeSessionPayload(
         "v1",
         info,
         messages,
         source="json_store",
-        vcs=(
-            vcs_from_project(_read_json(root / "project" / f"{project_id}.json"))
-            if project_id
-            else None
-        ),
+        vcs=vcs_from_project(_read_json(proj_path)) if proj_path is not None else None,
         root_id=_root_id(root, session_id, parent_id) if parent_id else session_id,
     )
 
@@ -180,16 +206,32 @@ def _collect_session_files(
     session_path: Path,
     *,
     messages: Sequence[Path] | None = None,
+    info: Mapping[str, Any] | None = None,
 ) -> tuple[Path, ...]:
     session_id = session_path.stem
-    msg_files = _json_files(root / _MESSAGE / session_id) if messages is None else messages
+    if messages is None:
+        msg_files = (
+            _json_files(root / _MESSAGE / session_id)
+            if is_dir_no_symlink(root / _MESSAGE) and _safe_segment(session_id)
+            else []
+        )
+    else:
+        msg_files = messages
+    part_root_ok = is_dir_no_symlink(root / _PART)
     files: list[Path] = [session_path]
     for message in msg_files:
         files.append(message)
-        files.extend(_json_files(root / _PART / message.stem))
+        if part_root_ok and _safe_segment(message.stem):
+            files.extend(_json_files(root / _PART / message.stem))
     for subdir in ("session_share", "share"):
-        if _is_reg(sidecar := root / subdir / f"{session_id}.json"):
+        if (sidecar := _safe_json_path(root, subdir, session_id)) and _is_reg(sidecar):
             files.append(sidecar)
+    if info is None:
+        info = _read_json(session_path) or {}
+    project_ids = {session_path.parent.name, as_str(info.get("projectID"))}
+    for project_id in sorted(pid for pid in project_ids if pid):
+        if (proj := _safe_json_path(root, "project", project_id)) and _is_reg(proj):
+            files.append(proj)
     return tuple(files)
 
 
@@ -206,10 +248,14 @@ def _ref(agent: str, root: Path, session_path: Path) -> SessionRef | None:
     if info is None:
         return None
     session_id = session_path.stem
-    messages = _json_files(root / _MESSAGE / session_id)
+    messages = (
+        _json_files(root / _MESSAGE / session_id)
+        if is_dir_no_symlink(root / _MESSAGE) and _safe_segment(session_id)
+        else []
+    )
     if not messages:
         return None
-    files = _collect_session_files(root, session_path, messages=messages)
+    files = _collect_session_files(root, session_path, messages=messages, info=info)
     size = 0
     newest_ns = 0
     session_st: os.stat_result | None = None

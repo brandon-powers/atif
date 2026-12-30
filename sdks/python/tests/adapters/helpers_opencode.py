@@ -15,13 +15,13 @@
 
 """Helpers and synthetic builders for OpenCode adapter tests.
 
-Fixtures under ``fixtures/opencode/`` (7 core files + ``captures/``) are real OpenCode
+Fixtures under ``fixtures/opencode/`` (9 core golden pairs + ``captures/``) are real OpenCode
 sessions (``v1.19.6`` / ``v2.0.0`` / ``v2.6.7``), except ``v1_legacy.jsonl`` (``1.2.0``)
 and ``captures/v2_0_compaction.jsonl`` (``2.0.0``) which were captured with a scripted
 provider. Paths are scrubbed to ``/work/opencode*``; ``minimal.jsonl`` keeps full-length
 ``reasoningEncryptedContent`` signatures while other captures and ``*_db.sql`` dumps
 truncate opaque ciphertext (>64 chars) to 64 chars, and ``v1_compaction.jsonl`` trims
-repetitive ``big.txt`` filler reads. Nine canonical fixtures keep checked-in goldens in
+repetitive ``big.txt`` filler reads. All 9 top-level fixtures keep checked-in goldens in
 ``test_goldens.py``; all 32 JSONL fixtures are strictly validated as ATIF-E and ATIF in
 ``test_opencode_parser.py``. Pinned upstream schemas live in ``docs-mintlify/guides/opencode.mdx``.
 """

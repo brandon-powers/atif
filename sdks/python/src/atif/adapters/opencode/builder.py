@@ -35,7 +35,6 @@ from .norm import (
     build_environment,
     error_stop_reason,
     is_legacy_inclusive_output,
-    iso_time,
     later_time,
     metadata_failure,
     model_meta,
@@ -175,7 +174,7 @@ class Builder:
         self._fork_origin = as_str(fork.get("sessionID"))
         self._fork_boundary_id = as_str(as_mapping(fork.get("boundary")).get("messageID"))
         self._copied_ids: set[str] | None = None
-        self._fork_created = iso_time(as_mapping(info.get("time")).get("created"))
+        self._fork_created_dt = parse_iso_time(as_mapping(info.get("time")).get("created"))
 
     def observe(self, raw: Any) -> str:
         if not raw or (dt := parse_iso_time(raw)) is None:
@@ -278,7 +277,9 @@ class Builder:
             return message_id in self._copied_ids
         if message_id and _FORK_COPY_ID.match(message_id):
             return True
-        return bool(ts and self._fork_created and ts < self._fork_created)
+        if ts and self._fork_created_dt is not None and (ts_dt := parse_iso_time(ts)) is not None:
+            return ts_dt < self._fork_created_dt
+        return False
 
     def set_context(self, *, model: Model = NO_MODEL, role: str = "", cwd: str = "") -> None:
         """Track the active model, agent, and working directory."""
@@ -449,6 +450,7 @@ class Builder:
         self,
         ts: str,
         *,
+        end_ts: str = "",
         manual: bool,
         summary: str = "",
         keep_id: str = "",
@@ -463,6 +465,8 @@ class Builder:
         comp: dict[str, Any] = {"trigger": "manual" if manual else "limit"}
         content: list[dict[str, Any]] = []
         extra: dict[str, Any] = {"compaction": comp, "metrics": metrics}
+        if end_ts:
+            extra["end_time"] = later_time(ts, end_ts)
         if model[0]:
             extra["model"] = model_meta(model)
         if failed:

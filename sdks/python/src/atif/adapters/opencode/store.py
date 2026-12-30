@@ -138,7 +138,11 @@ def resolve_opencode_db_paths(
     if location is not None:
         loc = Path(location).expanduser()
         candidates = (
-            [p for p in listdir(loc, warn=True) if p.suffix in _DB_SUFFIXES and not p.is_symlink()]
+            [
+                p
+                for p in listdir(loc, warn=True)
+                if p.suffix.lower() in _DB_SUFFIXES and not p.is_symlink()
+            ]
             if is_dir_no_symlink(loc)
             else [loc]
         )

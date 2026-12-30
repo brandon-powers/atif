@@ -192,6 +192,11 @@ def test_compaction(name: str, end: int, tmp_path: Path) -> None:
     assert comp["compaction"]["trigger"] == "limit"
     assert (comp["compaction"]["step_id_start"], comp["compaction"]["step_id_end"]) == (1, end)
     assert all(c["metrics"]["cost_usd"] >= 0 for c in comps)
+    if name == "v1_compaction":
+        assert len(comps) == 2
+        start_dt = parse_iso_time(comp["start_time"])
+        end_dt = parse_iso_time(comp["end_time"])
+        assert start_dt is not None and end_dt is not None and end_dt > start_dt
     if name == "v2_0_compaction":
         source = load_export(name)
         message_cost = sum(m.get("cost") or 0 for m in source["messages"])
@@ -961,3 +966,55 @@ def test_run_log_provenance_schema_and_source(
     ext = traj["extensions"]["ai.opencode"]
     assert ext["schema_version"] == expected_schema
     assert ext["source"] == "run_log"
+
+
+def test_fork_exact_second_timestamp_boundary(tmp_path: Path) -> None:
+    # Exact-second ISO strings omit ".000" ("...07Z" vs "...07.500Z"); compare datetimes.
+    t_exact = 1_798_542_007_000
+    t_half = 1_798_542_007_500
+    # Case A: fork created on exact second, native post-fork steps at +500ms must stay native.
+    data_a = make_v2_export(
+        [
+            {"id": "msg_u_post", "type": "user", "text": "after", "time": {"created": t_half}},
+            {
+                "id": "msg_a_post",
+                "type": "assistant",
+                "agent": "build",
+                "model": {"id": "m", "providerID": "p"},
+                "content": [{"type": "text", "text": "reply"}],
+                "finish": "stop",
+                "tokens": {"input": 5, "output": 2},
+                "cost": 0.05,
+                "time": {"created": t_half + 100, "completed": t_half + 200},
+            },
+        ],
+        info={
+            "fork": {"sessionID": "ses_origin"},
+            "cost": 0.05,
+            "time": {"created": t_exact, "updated": t_half + 200},
+        },
+    )
+    traj_a, steps_a = convert(data_a, tmp_path)
+    assert all("original_trajectory_id" not in s for s in steps_a)
+    assert "unattributed_cost_usd" not in traj_a["extensions"]["ai.opencode"]
+
+    # Case B: copied step on exact second before fork at +500ms must be marked copied.
+    data_b = make_v2_export(
+        [
+            {"id": "msg_u_pre", "type": "user", "text": "before", "time": {"created": t_exact}},
+            {
+                "id": "msg_u_post",
+                "type": "user",
+                "text": "after",
+                "time": {"created": t_half + 100},
+            },
+        ],
+        info={
+            "fork": {"sessionID": "ses_origin"},
+            "time": {"created": t_half, "updated": t_half + 100},
+        },
+    )
+    _, steps_b = convert(data_b, tmp_path)
+    assert steps_b[0].get("original_trajectory_id") == "ses_origin"
+    assert steps_b[0].get("original_trajectory_reason") == "fork"
+    assert "original_trajectory_id" not in steps_b[1]

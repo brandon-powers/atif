@@ -36,10 +36,11 @@ from atif.adapters.streams import write_event_stream
 
 from .folder import (
     find_folder_sessions,
-    load_folder_session_from_path,
+    load_folder_session,
+    session_file_for,
     source_files_for_session_path,
 )
-from .norm import looks_like_opencode
+from .norm import as_str, looks_like_opencode
 from .parser import iter_opencode_stream_payloads
 from .store import (
     OpenCodeStoreSession,
@@ -49,6 +50,7 @@ from .store import (
 )
 from .translator import (
     AGENT_NAME,
+    child_action_ids,
     iter_translate_opencode_payloads,
     translate_opencode_session_to_atif_events,
     translate_opencode_to_atif_events,
@@ -96,8 +98,18 @@ class OpenCodeAdapter:
         opts = options or ConvertOptions()
         sid_opt, tid_opt = opts.session_id or "", opts.trajectory_id or ""
         if opts.filename:
-            payload = load_folder_session_from_path(Path(opts.filename).expanduser())
-            if payload is not None:
+            session = session_file_for(Path(opts.filename).expanduser())
+            if session is not None:
+                root = session.parent.parent.parent
+                payload = load_folder_session(root, session.stem, session_path=session)
+                if parent := as_str(payload.info.get("parentID")):
+                    try:
+                        parent_events = translate_opencode_session_to_atif_events(
+                            load_folder_session(root, parent)
+                        )
+                    except FileNotFoundError:
+                        parent_events = []
+                    payload.parent_action_id = child_action_ids(parent_events).get(session.stem, "")
                 yield from translate_opencode_session_to_atif_events(
                     payload, session_id=sid_opt, trajectory_id=tid_opt
                 )

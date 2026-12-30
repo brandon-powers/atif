@@ -209,6 +209,7 @@ def _v2_compaction(b: Builder, msg: Mapping[str, Any], ts: str) -> None:
     failed = status == "failed"
     b.compaction(
         ts,
+        end_ts=b.observe(as_mapping(msg.get("time")).get("completed")),
         manual=msg.get("reason") == "manual",
         summary=_text(msg.get("summary")),
         keep_id=as_str(as_mapping(msg.get("metadata")).get("keepID")),
@@ -420,6 +421,7 @@ def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
         parent_parts = parents.get(as_str(info.get("parentID")), [])
 
         if info.get("summary") is True:
+            b.begin_message(mid, ts)
             marker = _compaction_part(parent_parts) or {}
             for part in parts:
                 turn.add(part)
@@ -429,6 +431,7 @@ def _translate_v1(b: Builder, messages: Sequence[Mapping[str, Any]]) -> None:
             failed = error is not None or info.get("finish") == "error"
             b.compaction(
                 ts,
+                end_ts=end_ts,
                 manual=marker.get("auto") is False,
                 summary="\n".join(p["text"] for p in turn.content if p.get("type") == "text"),
                 keep_id=as_str(marker.get("tail_start_id")),

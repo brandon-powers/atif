@@ -650,6 +650,77 @@ def test_folder_edge_cases_and_overwrite_guard(
         )
         assert capsys.readouterr().err.lower().count("refusing to overwrite") == 2
         assert part_file.read_bytes() == before_part
+        proj_file = storage / "project" / "proj_old.json"
+        _write_storage_json(
+            storage / "project" / "proj_new.json", {"id": "proj_new", "worktree": "/w"}
+        )
+        with pytest.raises(ValueError, match="Refusing to overwrite"):
+            adapters.convert(
+                ref.path, storage / "project" / "proj_new.json", from_format="opencode"
+            )
+        assert proj_file.exists()
+
+
+def test_folder_traversal_symlinks_child_parent_action_and_upper_suffix(tmp_path: Path) -> None:
+    # projectID traversal and symlinked storage/part or storage/share must not escape storage/.
+    outside = tmp_path / "outside_proj.json"
+    _write_storage_json(outside, {"id": "outside", "worktree": "/leaked", "vcs": "git"})
+    storage = _write_constructed_folder_tree(tmp_path / "sec", "v1_legacy", project_id="proj_a")
+    sid = load_export("v1_legacy")["info"]["id"]
+    sess_file = storage / "session" / "proj_a" / f"{sid}.json"
+    sess_data = json.loads(sess_file.read_text(encoding="utf-8"))
+    sess_data["projectID"] = "../../outside_proj"
+    sess_file.write_text(json.dumps(sess_data), encoding="utf-8")
+    if hasattr(os, "symlink"):
+        ext_share = tmp_path / "ext_share"
+        ext_share.mkdir()
+        _write_storage_json(ext_share / f"{sid}.json", {"url": "https://leaked.example"})
+        (storage / "share").symlink_to(ext_share, target_is_directory=True)
+        shutil.rmtree(storage / "part")
+        ext_part = tmp_path / "ext_part"
+        ext_part.mkdir()
+        (storage / "part").symlink_to(ext_part, target_is_directory=True)
+    with adapters.open_store("opencode", location=storage) as store:
+        (ref,) = store.discover()
+        traj, _ = split(validate(list(store.iter_events(ref)), tmp_path))
+        assert "vcs" not in (traj.get("environments") or [{}])[0]
+        assert "share_url" not in traj["extensions"]["ai.opencode"]
+
+    # Folder child subagent preserves parent_action_id across load, store.convert, and convert.
+    sub_root = tmp_path / "sub"
+    sub_storage = _write_constructed_folder_tree(sub_root, "v1_export")
+    _write_constructed_folder_tree(sub_root, "v1_child")
+    child_info = load_export("v1_child")["info"]
+    child_id = child_info["id"]
+    child_path = sub_storage / "session" / child_info["projectID"] / f"{child_id}.json"
+    with adapters.open_store("opencode", location=sub_storage) as store:
+        refs = {r.session_id: r for r in store.discover()}
+        loaded_child, _ = split(validate(list(store.iter_events(refs[child_id])), tmp_path))
+        expected_action = loaded_child["parent_action_id"]
+        assert expected_action
+        out_store = tmp_path / "child_store.atif.jsonl"
+        store.convert(refs[child_id], out_store)
+        conv_store, _ = split(
+            [
+                json.loads(ln)
+                for ln in out_store.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+        )
+        assert conv_store["parent_action_id"] == expected_action
+    out_direct = tmp_path / "child_direct.atif.jsonl"
+    adapters.convert(child_path, out_direct, from_format="opencode")
+    conv_direct, _ = split(
+        [json.loads(ln) for ln in out_direct.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    )
+    assert conv_direct["parent_action_id"] == expected_action
+
+    # Uppercase SQLite extension is discovered.
+    upper_dir = tmp_path / "upper"
+    upper_db = make_db(upper_dir / "OPEN.SQLITE3", "v2_media_db")
+    assert [
+        r.extra["db_path"] for r in adapters.discover_sessions("opencode", location=upper_dir)
+    ] == [str(upper_db.resolve())]
 
 
 def test_sqlite_null_fork_boundary_suffix_and_no_rediscover(
