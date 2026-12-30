@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Behavior of the OpenCode adapter (see ``fixtures/opencode/PROVENANCE.txt``)."""
+"""Behavior of the OpenCode adapter (see ``helpers_opencode.py`` for fixture notes)."""
 
 from __future__ import annotations
 
